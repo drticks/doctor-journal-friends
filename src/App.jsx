@@ -459,7 +459,7 @@ const ContactCTA = ({ kind, style = {} }) => {
   const isMail = kind === "mail";
   const props = isMail
     ? { href: `mailto:${"itsdrticks@gmail.com"}`, label: "Contact Us" }
-    : { href: "https://www.instagram.com/dr.ticks/", target: "_blank", rel: "noopener noreferrer", label: "Follow on Instagram" };
+    : { href: `https://www.instagram.com/${PLUS_CONTACT_INSTAGRAM}/`, target: "_blank", rel: "noopener noreferrer", label: "Follow on Instagram" };
   return (
     <a {...props} style={{
       display: "inline-flex", alignItems: "center", gap: 7,
@@ -573,7 +573,7 @@ function WelcomeModal({ state, dispatch }) {
 }
 
 // Where people go to buy Journal Plus. Change the handle here.
-const PLUS_CONTACT_INSTAGRAM = "dr.ticks";
+const PLUS_CONTACT_INSTAGRAM = "the.y.trader";
 function PlusContactBox({ email }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
