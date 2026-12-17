@@ -572,6 +572,39 @@ function WelcomeModal({ state, dispatch }) {
   );
 }
 
+// Where people go to buy Journal Plus. Change the handle here.
+const PLUS_CONTACT_INSTAGRAM = "dr.ticks";
+function PlusContactBox({ email }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    try { navigator.clipboard.writeText(email).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }).catch(() => {}); } catch {}
+  };
+  return (
+    <div style={{ background: C.surfaceHigh, border: `1px solid ${C.purple}55`, borderRadius: 12, padding: 16 }}>
+      <div style={{ fontWeight: 800, fontSize: 14, marginBottom: 8 }}>How to get Journal Plus</div>
+      <ol style={{ margin: "0 0 14px", paddingLeft: 18, fontSize: 12.5, color: C.textMuted, lineHeight: 1.7 }}>
+        <li>Message <b style={{ color: C.text }}>@{PLUS_CONTACT_INSTAGRAM}</b> on Instagram and tell them which plan you want (monthly, yearly or lifetime).</li>
+        <li>Pay as agreed in the chat.</li>
+        <li>Send the <b style={{ color: C.text }}>email you signed up with</b>. It must match exactly, or Plus can't be turned on.</li>
+        <li>Once it's on, log out and log back in to see Plus.</li>
+      </ol>
+      {email && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 9, padding: "8px 10px", marginBottom: 12 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 10.5, color: C.textDim, fontWeight: 700, textTransform: "uppercase" }}>Your account email</div>
+            <div style={{ fontSize: 13, color: C.text, overflow: "hidden", textOverflow: "ellipsis" }}>{email}</div>
+          </div>
+          <Btn small variant="ghost" onClick={copy}>{copied ? "Copied ✓" : "Copy"}</Btn>
+        </div>
+      )}
+      <a href={`https://www.instagram.com/${PLUS_CONTACT_INSTAGRAM}/`} target="_blank" rel="noopener noreferrer"
+        style={{ display: "block", textAlign: "center", textDecoration: "none", background: C.accent, color: "#000", fontWeight: 800, fontSize: 14, padding: "12px 0", borderRadius: 10 }}>
+        Message @{PLUS_CONTACT_INSTAGRAM} on Instagram
+      </a>
+    </div>
+  );
+}
+
 function UpgradeModal({ state, dispatch }) {
   const plus = isPlus(state);
   const FEATURES = [
@@ -634,7 +667,7 @@ function UpgradeModal({ state, dispatch }) {
         {plus ? (
           <div style={{ background: C.accentDim, border: `1px solid ${C.accent}44`, borderRadius: 10, padding: "12px 14px", fontSize: 13, color: C.accent }}>✓ You're on Journal Plus.</div>
         ) : (
-          <div style={{ background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 10, padding: "12px 14px", fontSize: 13, color: C.textMuted, textAlign: "center", lineHeight: 1.5 }}>You're on Journal Basic. Journal Plus is turned on for your account by the journal admin — ask them if you'd like it.</div>
+          <PlusContactBox email={state.currentUser?.email} />
         )}
       </div>
     </div>
