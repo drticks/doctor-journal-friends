@@ -351,12 +351,20 @@ const fmtTime = (iso) => new Date(iso).toLocaleTimeString("en-US", { hour: "2-di
 const ACCOUNT_COLORS = [C.accent, C.yellow, C.blue, "#ff8844", "#cc44ff", "#44ccff", "#ff44cc"];
 
 // ─── PLAN / FEATURE GATING ────────────────────────────────────────────────────
-// Journal Basic (free) vs Journal Plus ($10/mo). NOTE: this is client-side UI gating
+// Journal Basic (free) vs Journal Plus. NOTE: this is client-side UI gating
 // only — there's no backend/payment processor wired up yet, so it's easy to
 // bypass via devtools. Fine for a prototype / trust-based rollout; swap the
 // SET_PLAN dispatch for a real server-verified subscription check before
 // charging real money.
 const PLAN_NAME = { free: "Journal Basic", plus: "Journal Plus" };
+// Journal Plus prices (display only — there is no payment system; the admin
+// turns Plus on per user). Change the numbers here and everything updates.
+const PRICE_MONTHLY = 25;
+const PRICE_YEARLY = 199;
+const PRICE_LIFETIME = 499;
+const PRICE_YEARLY_SAVE = PRICE_MONTHLY * 12 - PRICE_YEARLY;                // 101
+const PRICE_YEARLY_SAVE_PCT = Math.round(PRICE_YEARLY_SAVE / (PRICE_MONTHLY * 12) * 100); // 34
+const PRICE_YEARLY_PER_MONTH = (PRICE_YEARLY / 12).toFixed(2);              // 16.58
 const FREE_LIMITS = { maxTrades: 40, maxAccounts: 1, maxSetups: 4, maxScreenshots: 1 };
 // Handle / Public Profile / Find Traders is temporarily disabled (reported
 // not working) — flip this back on once it's fixed. Hides the "Handle"
@@ -523,7 +531,7 @@ function UpgradeGate({ title, desc, dispatch }) {
         <div style={{ marginBottom: 10 }}><PlusBadge /></div>
         <div style={{ fontWeight: 800, fontSize: 19, marginBottom: 8 }}>{title}</div>
         <div style={{ fontSize: 13, color: C.textMuted, marginBottom: 24, lineHeight: 1.6 }}>{desc}</div>
-        <Btn variant="gradient" onClick={() => dispatch({ type: "OPEN_MODAL", modal: "upgrade" })} style={{ width: "100%", justifyContent: "center" }}>✨ Upgrade to Journal Plus — $10/mo</Btn>
+        <Btn variant="gradient" onClick={() => dispatch({ type: "OPEN_MODAL", modal: "upgrade" })} style={{ width: "100%", justifyContent: "center" }}>✨ Upgrade to Journal Plus — from ${PRICE_YEARLY_PER_MONTH}/mo</Btn>
       </div>
     </div>
   );
@@ -585,18 +593,26 @@ function UpgradeModal({ state, dispatch }) {
           </div>
           <button onClick={() => dispatch({ type: "CLOSE_MODAL" })} style={{ background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 9, width: 32, height: 32, color: C.textMuted, fontSize: 20, cursor: "pointer" }}>×</button>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14, margin: "20px 0" }}>
-          <div style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 14, padding: 20 }}>
-            <div style={{ fontWeight: 800, fontSize: 15, marginBottom: 4 }}>Journal Basic</div>
-            <div style={{ fontSize: 12, color: C.textDim, marginBottom: 14 }}>Free, forever</div>
-            <div className="mono" style={{ fontSize: 26, fontWeight: 800 }}>$0</div>
+        <div style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 14, padding: "14px 18px", margin: "20px 0 12px", display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 800, fontSize: 15 }}>Journal Basic</div>
+            <div style={{ fontSize: 12, color: C.textDim }}>Free, forever</div>
           </div>
-          <div style={{ background: `linear-gradient(160deg, ${C.blue}18, ${C.purple}18)`, border: `1px solid ${C.purple}55`, borderRadius: 14, padding: 20, position: "relative" }}>
-            <div style={{ position: "absolute", top: -10, right: 16 }}><PlusBadge /></div>
-            <div style={{ fontWeight: 800, fontSize: 15, marginBottom: 4 }}>Journal Plus</div>
-            <div style={{ fontSize: 12, color: C.textDim, marginBottom: 14 }}>Full access, cancel anytime</div>
-            <div className="mono" style={{ fontSize: 26, fontWeight: 800 }}>$10<span style={{ fontSize: 13, color: C.textDim, fontWeight: 600 }}>/mo</span></div>
-          </div>
+          <div className="mono" style={{ fontSize: 24, fontWeight: 800 }}>$0</div>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, margin: "0 0 20px" }}>
+          {[
+            { key: "monthly", name: "Monthly", price: PRICE_MONTHLY, per: "/mo", note: "Billed monthly" },
+            { key: "yearly", name: "Yearly", price: PRICE_YEARLY, per: "/yr", note: `Only $${PRICE_YEARLY_PER_MONTH}/mo — save $${PRICE_YEARLY_SAVE} (${PRICE_YEARLY_SAVE_PCT}% off)`, badge: `SAVE ${PRICE_YEARLY_SAVE_PCT}%`, hot: true },
+            { key: "lifetime", name: "Lifetime", price: PRICE_LIFETIME, per: " once", note: "Pay once, use forever", badge: "LIFETIME OFFER" },
+          ].map(o => (
+            <div key={o.key} style={{ background: o.hot ? `linear-gradient(160deg, ${C.blue}22, ${C.purple}22)` : `linear-gradient(160deg, ${C.blue}10, ${C.purple}10)`, border: `${o.hot ? 2 : 1}px solid ${C.purple}${o.hot ? "aa" : "55"}`, borderRadius: 14, padding: "20px 16px 16px", position: "relative", textAlign: "center" }}>
+              {o.badge && <div style={{ position: "absolute", top: -10, left: "50%", transform: "translateX(-50%)", background: o.hot ? C.accent : C.purple, color: "#000", fontSize: 10, fontWeight: 800, padding: "3px 10px", borderRadius: 999, whiteSpace: "nowrap" }}>{o.badge}</div>}
+              <div style={{ fontWeight: 800, fontSize: 14, marginBottom: 6 }}>Plus · {o.name}</div>
+              <div className="mono" style={{ fontSize: 28, fontWeight: 800 }}>${o.price}<span style={{ fontSize: 12, color: C.textDim, fontWeight: 600 }}>{o.per}</span></div>
+              <div style={{ fontSize: 11.5, color: C.textDim, marginTop: 6, lineHeight: 1.4 }}>{o.note}</div>
+            </div>
+          ))}
         </div>
         <div style={{ overflowX: "auto", marginBottom: 22 }}>
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -908,7 +924,7 @@ function defaultState() {
     // before the person can reach the rest of the journal.
     ritual: { enabled: true },
     ritualLog: {}, // { "2026-08-06_London": { intention, skipped, completedAt } }
-    plan: "free", // "free" (Journal Basic) | "plus" (Journal Plus $10/mo)
+    plan: "free", // "free" (Journal Basic) | "plus" (Journal Plus)
     theme: { name: "Neon", mode: "night" },
     customTheme: null, // { bg, surface, accent, text } — set once the person picks colors for the Custom theme
     userHandle: "", // e.g. "saood123", shown with an @ prefix
