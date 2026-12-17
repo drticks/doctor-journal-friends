@@ -1533,8 +1533,16 @@ function AuthScreen({ state, dispatch, onDemo }) {
     if (!name || !email || !password) { setError("All fields required."); return; }
     if (password.length < 6) { setError("Password must be at least 6 characters."); return; }
     setError(""); setBusy(true);
-    const { data, error: err } = await supabase.auth.signUp({ email, password, options: { data: { name } } });
+    const { data, error: err } = await supabase.auth.signUp({ email: email.trim(), password, options: { data: { name } } });
     setBusy(false);
+    const alreadyExists = /already (registered|been registered|exists)|user_already_exists/i.test((err?.message || "") + " " + (err?.code || ""))
+      // With "Confirm email" on, Supabase hides duplicates: no error, but the returned user has no identities.
+      || (!err && data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0);
+    if (alreadyExists) {
+      setMode("login");
+      setError("This email already has an account. Sign in with it instead — if you forgot your password, ask the journal admin.");
+      return;
+    }
     if (err) { setError(err.message); return; }
     if (data.user && data.session) {
       dispatch({ type: "REGISTER", user: { id: data.user.id, email: data.user.email, name, plan: data.user.app_metadata?.plan, planUntil: data.user.app_metadata?.plan_until } });
