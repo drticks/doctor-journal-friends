@@ -368,8 +368,12 @@ const PLUS_ONLY_PAGES = { mynotes: "My Notes", analytics: "Analytics", emotions:
 // All Journal Plus-gated features are temporarily unlocked for every user while we
 // run a free promo. To restore normal paywalling later, just flip this flag
 // back to false (or swap the isPlus body back to `state.plan === "plus"`).
-const PROMO_ALL_FEATURES_FREE = true;
-const isPlus = (state) => PROMO_ALL_FEATURES_FREE ? true : state.plan === "plus";
+const PROMO_ALL_FEATURES_FREE = false;
+// New sign-ups are on Journal Basic. A user's plan comes from their Supabase
+// login record (app_metadata.plan), which only the project owner can change
+// (see the SQL in the setup notes). It is deliberately NOT read from the
+// journal data the user saves, because users can edit that themselves.
+const isPlus = (state) => PROMO_ALL_FEATURES_FREE || state.isDemo === true || state.currentUser?.plan === "plus";
 const canAddTrade = (state) => isPlus(state) || state.trades.length < FREE_LIMITS.maxTrades;
 const canAddAccount = (state) => isPlus(state) || state.accounts.length < FREE_LIMITS.maxAccounts;
 const canAddSetup = (state) => isPlus(state) || state.strategies.length < FREE_LIMITS.maxSetups;
@@ -609,15 +613,9 @@ function UpgradeModal({ state, dispatch }) {
           </table>
         </div>
         {plus ? (
-          <>
-            <div style={{ background: C.accentDim, border: `1px solid ${C.accent}44`, borderRadius: 10, padding: "12px 14px", fontSize: 13, color: C.accent, marginBottom: 12 }}>✓ You're already on Journal Plus. Thanks for supporting DR. JOURNAL!</div>
-            <Btn variant="ghost" onClick={() => dispatch({ type: "SET_PLAN", plan: "free" })} style={{ width: "100%", justifyContent: "center" }}>Downgrade to Journal Basic</Btn>
-          </>
+          <div style={{ background: C.accentDim, border: `1px solid ${C.accent}44`, borderRadius: 10, padding: "12px 14px", fontSize: 13, color: C.accent }}>✓ You're on Journal Plus.</div>
         ) : (
-          <>
-            <Btn variant="gradient" onClick={() => dispatch({ type: "SET_PLAN", plan: "plus" })} style={{ width: "100%", justifyContent: "center", padding: "14px 0", fontSize: 15 }}>✨ Activate Journal Plus</Btn>
-            <div style={{ fontSize: 11, color: C.textDim, textAlign: "center", marginTop: 10 }}>Demo mode — no card charged. Wire this button to real billing (e.g. Stripe Checkout) before launch.</div>
-          </>
+          <div style={{ background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 10, padding: "12px 14px", fontSize: 13, color: C.textMuted, textAlign: "center", lineHeight: 1.5 }}>You're on Journal Basic. Journal Plus is turned on for your account by the journal admin — ask them if you'd like it.</div>
         )}
       </div>
     </div>
@@ -1477,7 +1475,7 @@ function AuthScreen({ state, dispatch, onDemo }) {
     const { data, error: err } = await supabase.auth.signInWithPassword({ email, password });
     setBusy(false);
     if (err) { setError(err.message); return; }
-    dispatch({ type: "LOGIN", user: { id: data.user.id, email: data.user.email, name: data.user.user_metadata?.name || data.user.email } });
+    dispatch({ type: "LOGIN", user: { id: data.user.id, email: data.user.email, name: data.user.user_metadata?.name || data.user.email, plan: data.user.app_metadata?.plan } });
   };
   const register = async () => {
     if (!name || !email || !password) { setError("All fields required."); return; }
@@ -1487,7 +1485,7 @@ function AuthScreen({ state, dispatch, onDemo }) {
     setBusy(false);
     if (err) { setError(err.message); return; }
     if (data.user && data.session) {
-      dispatch({ type: "REGISTER", user: { id: data.user.id, email: data.user.email, name } });
+      dispatch({ type: "REGISTER", user: { id: data.user.id, email: data.user.email, name, plan: data.user.app_metadata?.plan } });
     } else {
       setError("Account created — check your email to confirm it, then sign in with the same email and password.");
       setMode("login");
@@ -11392,17 +11390,17 @@ function Settings({ state, dispatch }) {
           <div style={{ flex: 1, minWidth: 220 }}>
             <SectionLabel>Plan &amp; Billing</SectionLabel>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <div style={{ fontWeight: 800, fontSize: 18 }}>{PROMO_ALL_FEATURES_FREE ? "All Features Unlocked" : (PLAN_NAME[state.plan] || "Journal Basic")}</div>
+              <div style={{ fontWeight: 800, fontSize: 18 }}>{PROMO_ALL_FEATURES_FREE ? "All Features Unlocked" : (isPlus(state) ? PLAN_NAME.plus : PLAN_NAME.free)}</div>
               {isPlus(state) && <PlusBadge />}
               {PROMO_ALL_FEATURES_FREE && <Badge color={C.yellow}>FREE PROMO</Badge>}
             </div>
             <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>
               {PROMO_ALL_FEATURES_FREE
-                ? `You're on ${PLAN_NAME[state.plan] || "Journal Basic"}, but every Journal Plus feature is free for everyone during our launch promo. Some features will move to a paid plan soon.`
-                : (isPlus(state) ? "Full access — $10/month." : "Free plan — limited trades, accounts, and setups. Upgrade for the full journal.")}
+                ? `You're on ${isPlus(state) ? PLAN_NAME.plus : PLAN_NAME.free}, but every Journal Plus feature is free for everyone during our launch promo. Some features will move to a paid plan soon.`
+                : (isPlus(state) ? "Full access to every feature." : "Free plan — limited trades, accounts, setups and screenshots. Ask the journal admin about Plus.")}
             </div>
           </div>
-          <Btn variant={isPlus(state) ? "ghost" : "gradient"} onClick={() => dispatch({ type: "OPEN_MODAL", modal: "upgrade" })}>{isPlus(state) ? "Manage Plan" : "✨ Upgrade to Journal Plus"}</Btn>
+          <Btn variant={isPlus(state) ? "ghost" : "gradient"} onClick={() => dispatch({ type: "OPEN_MODAL", modal: "upgrade" })}>{isPlus(state) ? "View Plan" : "See what Plus includes"}</Btn>
         </div>
       </Card>
 
@@ -12090,7 +12088,7 @@ export default function App() {
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user) {
-        dispatch({ type: "LOGIN", user: { id: session.user.id, email: session.user.email, name: session.user.user_metadata?.name || session.user.email } });
+        dispatch({ type: "LOGIN", user: { id: session.user.id, email: session.user.email, name: session.user.user_metadata?.name || session.user.email, plan: session.user.app_metadata?.plan } });
       }
       setAuthChecked(true);
     });
