@@ -660,7 +660,7 @@ function UpgradeModal({ state, dispatch }) {
             <div style={{ fontSize: 12.5, color: C.textDim, margin: "6px 0 14px", lineHeight: 1.5 }}>Everything you need to start journaling your trades.</div>
             <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
               <span className="mono" style={{ fontSize: 40, fontWeight: 800 }}>$0</span>
-              <span style={{ fontSize: 14, color: C.textDim }}>forever</span>
+              <span style={{ fontSize: 14, color: C.textDim }}>for now</span>
             </div>
             <div style={{ fontSize: 12, color: C.textDim, minHeight: 18, marginBottom: 14 }}>No card needed</div>
             <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14, padding: "14px 16px", flex: 1 }}>
