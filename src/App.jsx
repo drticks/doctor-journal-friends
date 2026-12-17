@@ -607,68 +607,131 @@ function PlusContactBox({ email }) {
 
 function UpgradeModal({ state, dispatch }) {
   const plus = isPlus(state);
-  const FEATURES = [
-    ["Trades", "Up to 40", "Unlimited"],
-    ["Accounts", "1", "Unlimited"],
-    ["Playbook setups", "Up to 4", "Unlimited"],
-    ["Custom Sessions & Emotions", "—", "✓"],
-    ["Analytics", "—", "✓"],
-    ["Edge Score (behavioral)", "—", "✓"],
-    ["Prop Firm Tracker", "—", "✓"],
-    ["Live Capital Tracker", "—", "✓"],
-    ["Import / Export data", "—", "✓"],
-    ["Themes & watermark", "Default only", "All themes + custom logo"],
-  ];
+  const [billing, setBilling] = useState("yearly");
+  const [showContact, setShowContact] = useState(false);
+
+  const Check = ({ ok = true, color }) => (
+    <span style={{ width: 22, height: 22, borderRadius: "50%", flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", background: ok ? (color || C.accent) + "22" : C.surfaceHigh, color: ok ? (color || C.accent) : C.textDim, fontSize: 12, fontWeight: 800 }}>{ok ? "✓" : "–"}</span>
+  );
+  const Row = ({ text, ok = true, color }) => (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0", fontSize: 13.5, color: ok ? C.text : C.textDim, textDecoration: ok ? "none" : "none" }}>
+      <Check ok={ok} color={color} /><span>{text}</span>
+    </div>
+  );
+  const Group = ({ title, children }) => (
+    <div style={{ minWidth: 0 }}>
+      <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 2, color: C.accent, textTransform: "uppercase", margin: "0 0 8px" }}>{title}</div>
+      {children}
+    </div>
+  );
+
+  const price = billing === "monthly"
+    ? { big: `$${PRICE_MONTHLY}`, per: "/ month", sub: "Billed monthly — cancel anytime" }
+    : billing === "yearly"
+      ? { big: `$${PRICE_YEARLY_PER_MONTH}`, per: "/ month", sub: `Billed $${PRICE_YEARLY} / year` }
+      : { big: `$${PRICE_LIFETIME}`, per: "one time", sub: "Pay once — yours forever" };
+  const badge = billing === "yearly" ? `SAVE $${PRICE_YEARLY_SAVE}` : billing === "lifetime" ? "LIFETIME OFFER" : null;
+  const ctaLabel = billing === "monthly" ? `Get Plus — $${PRICE_MONTHLY}/mo` : billing === "yearly" ? `Get Plus — $${PRICE_YEARLY}/yr` : `Get Lifetime — $${PRICE_LIFETIME}`;
+
   return (
-    <div style={{ position: "fixed", inset: 0, background: "#000c", zIndex: 300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={e => e.target === e.currentTarget && dispatch({ type: "CLOSE_MODAL" })}>
-      <div className="fade-in" style={{ background: C.modalBg, border: `1px solid ${C.borderLight}`, borderRadius: 18, padding: 28, width: "100%", maxWidth: 620, maxHeight: "90vh", overflowY: "auto" }}>
-        <div style={{ display: "flex", alignItems: "center", marginBottom: 6 }}>
+    <div style={{ position: "fixed", inset: 0, background: "#000c", zIndex: 300, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: 16, overflowY: "auto" }} onClick={e => e.target === e.currentTarget && dispatch({ type: "CLOSE_MODAL" })}>
+      <div className="fade-in" style={{ background: C.modalBg, border: `1px solid ${C.borderLight}`, borderRadius: 20, padding: "24px 20px", width: "100%", maxWidth: 860, margin: "auto" }}>
+        <div style={{ display: "flex", alignItems: "center", marginBottom: 16 }}>
           <div style={{ flex: 1 }}>
-            <h2 style={{ fontSize: 20, fontWeight: 800 }}>Upgrade to Journal Plus</h2>
-            <div style={{ fontSize: 12, color: C.textDim, marginTop: 2 }}>Unlock the full trading journal.</div>
+            <h2 style={{ fontSize: 21, fontWeight: 800 }}>Choose your plan</h2>
+            <div style={{ fontSize: 12.5, color: C.textDim, marginTop: 2 }}>Compare Free and Plus side by side.</div>
           </div>
-          <button onClick={() => dispatch({ type: "CLOSE_MODAL" })} style={{ background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 9, width: 32, height: 32, color: C.textMuted, fontSize: 20, cursor: "pointer" }}>×</button>
+          <button onClick={() => dispatch({ type: "CLOSE_MODAL" })} style={{ background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 9, width: 34, height: 34, color: C.textMuted, fontSize: 20, cursor: "pointer" }}>×</button>
         </div>
-        <div style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 14, padding: "14px 18px", margin: "20px 0 12px", display: "flex", alignItems: "center", gap: 12 }}>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontWeight: 800, fontSize: 15 }}>Journal Basic</div>
-            <div style={{ fontSize: 12, color: C.textDim }}>Free, forever</div>
+
+        {/* Billing switch */}
+        <div style={{ display: "flex", justifyContent: "center", marginBottom: 26 }}>
+          <div style={{ display: "inline-flex", gap: 4, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 999, padding: 5, maxWidth: "100%" }}>
+            {[["monthly", "Pay monthly"], ["yearly", "Pay yearly"], ["lifetime", "Lifetime"]].map(([k, l]) => (
+              <button key={k} onClick={() => setBilling(k)} style={{ border: "none", cursor: "pointer", borderRadius: 999, padding: "9px 16px", fontSize: 13.5, fontWeight: 700, background: billing === k ? C.surfaceHigh : "transparent", color: billing === k ? C.text : C.textMuted, boxShadow: billing === k ? `0 0 0 1px ${C.borderLight}` : "none", whiteSpace: "nowrap" }}>{l}</button>
+            ))}
           </div>
-          <div className="mono" style={{ fontSize: 24, fontWeight: 800 }}>$0</div>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 12, margin: "0 0 20px" }}>
-          {[
-            { key: "monthly", name: "Monthly", price: PRICE_MONTHLY, per: "/mo", note: "Billed monthly" },
-            { key: "yearly", name: "Yearly", price: PRICE_YEARLY, per: "/yr", note: `Only $${PRICE_YEARLY_PER_MONTH}/mo — save $${PRICE_YEARLY_SAVE} (${PRICE_YEARLY_SAVE_PCT}% off)`, badge: `SAVE ${PRICE_YEARLY_SAVE_PCT}%`, hot: true },
-            { key: "lifetime", name: "Lifetime", price: PRICE_LIFETIME, per: " once", note: "Pay once, use forever", badge: "LIFETIME OFFER" },
-          ].map(o => (
-            <div key={o.key} style={{ background: o.hot ? `linear-gradient(160deg, ${C.blue}22, ${C.purple}22)` : `linear-gradient(160deg, ${C.blue}10, ${C.purple}10)`, border: `${o.hot ? 2 : 1}px solid ${C.purple}${o.hot ? "aa" : "55"}`, borderRadius: 14, padding: "20px 16px 16px", position: "relative", textAlign: "center" }}>
-              {o.badge && <div style={{ position: "absolute", top: -10, left: "50%", transform: "translateX(-50%)", background: o.hot ? C.accent : C.purple, color: "#000", fontSize: 10, fontWeight: 800, padding: "3px 10px", borderRadius: 999, whiteSpace: "nowrap" }}>{o.badge}</div>}
-              <div style={{ fontWeight: 800, fontSize: 14, marginBottom: 6 }}>Plus · {o.name}</div>
-              <div className="mono" style={{ fontSize: 28, fontWeight: 800 }}>${o.price}<span style={{ fontSize: 12, color: C.textDim, fontWeight: 600 }}>{o.per}</span></div>
-              <div style={{ fontSize: 11.5, color: C.textDim, marginTop: 6, lineHeight: 1.4 }}>{o.note}</div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 18, alignItems: "stretch" }}>
+          {/* FREE */}
+          <div style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 18, padding: 22, display: "flex", flexDirection: "column" }}>
+            <div style={{ fontSize: 24, fontWeight: 900, color: C.textMuted, letterSpacing: 0.5 }}>FREE</div>
+            <div style={{ fontSize: 12.5, color: C.textDim, margin: "6px 0 14px", lineHeight: 1.5 }}>Everything you need to start journaling your trades.</div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+              <span className="mono" style={{ fontSize: 40, fontWeight: 800 }}>$0</span>
+              <span style={{ fontSize: 14, color: C.textDim }}>forever</span>
             </div>
-          ))}
+            <div style={{ fontSize: 12, color: C.textDim, minHeight: 18, marginBottom: 14 }}>No card needed</div>
+            <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14, padding: "14px 16px", flex: 1 }}>
+              <Group title="What's included">
+                <Row text={`Up to ${FREE_LIMITS.maxTrades} trades`} />
+                <Row text={`${FREE_LIMITS.maxAccounts} trading account`} />
+                <Row text={`${FREE_LIMITS.maxSetups} Playbook setups`} />
+                <Row text={`${FREE_LIMITS.maxScreenshots} screenshot per trade`} />
+                <Row text="Dashboard & trade journal" />
+                <Row text="Preparation & checklist" />
+                <Row text="News & market hours" />
+              </Group>
+              <div style={{ height: 8 }} />
+              <Group title="Not included">
+                <Row ok={false} text="Advanced analytics" />
+                <Row ok={false} text="Behavioral Edge Score" />
+                <Row ok={false} text="Prop firm & live capital tracking" />
+                <Row ok={false} text="Bulk import of trades" />
+                <Row ok={false} text="My Notes & My Record" />
+              </Group>
+            </div>
+            <div style={{ marginTop: 16, textAlign: "center", fontSize: 13, fontWeight: 700, padding: "13px 0", borderRadius: 12, border: `1px solid ${C.border}`, color: C.textMuted }}>
+              {plus ? "Free plan" : "✓ Your current plan"}
+            </div>
+          </div>
+
+          {/* PLUS */}
+          <div style={{ background: `linear-gradient(160deg, ${C.blue}14, ${C.purple}1c)`, border: `1.5px solid ${C.purple}88`, borderRadius: 18, padding: 22, position: "relative", display: "flex", flexDirection: "column" }}>
+            <div style={{ position: "absolute", top: -12, left: 22, background: `linear-gradient(90deg, ${C.blue}, ${C.purple})`, color: "#000", fontSize: 11, fontWeight: 800, padding: "4px 12px", borderRadius: 999 }}>Most Popular</div>
+            {badge && <div style={{ position: "absolute", top: -14, right: 18, background: "#fff", color: C.purple, fontSize: 13, fontWeight: 900, padding: "6px 14px", borderRadius: 999, boxShadow: "0 4px 14px #0006" }}>{badge}</div>}
+            <div style={{ fontSize: 24, fontWeight: 900, color: C.blue, letterSpacing: 0.5 }}>PLUS</div>
+            <div style={{ fontSize: 12.5, color: C.textMuted, margin: "6px 0 14px", lineHeight: 1.5 }}>For serious traders who want to trade with a calm, disciplined edge.</div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+              <span className="mono" style={{ fontSize: 40, fontWeight: 800 }}>{price.big}</span>
+              <span style={{ fontSize: 14, color: C.textMuted }}>{price.per}</span>
+            </div>
+            <div style={{ fontSize: 12, color: C.textDim, minHeight: 18, marginBottom: 14 }}>{price.sub}</div>
+            <div style={{ background: "#00000055", border: `1px solid ${C.border}`, borderRadius: 14, padding: "14px 16px", flex: 1 }}>
+              <Group title="Trading tools">
+                <Row text="Unlimited trades" />
+                <Row text="Unlimited trading accounts" />
+                <Row text="Unlimited Playbook setups" />
+                <Row text="Prop firm management" />
+                <Row text="Live capital tracker" />
+                <Row text="Advanced analytics" />
+                <Row text="Up to 6 screenshots + TradingView links" />
+                <Row text="Bulk import of trades" />
+              </Group>
+              <div style={{ height: 8 }} />
+              <Group title="Psychological edge">
+                <Row color={C.purple} text="Behavioral Edge Score" />
+                <Row color={C.purple} text="My Notes" />
+                <Row color={C.purple} text="My Record" />
+                <Row color={C.purple} text="Custom sessions & emotions" />
+                <Row color={C.purple} text="All themes + custom watermark" />
+              </Group>
+            </div>
+            {plus ? (
+              <div style={{ marginTop: 16, textAlign: "center", fontSize: 14, fontWeight: 800, padding: "14px 0", borderRadius: 12, background: C.accentDim, border: `1px solid ${C.accent}55`, color: C.accent }}>
+                ✓ You're on Plus{state.currentUser?.planUntil ? ` until ${new Date(state.currentUser.planUntil).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}` : state.currentUser?.plan === "plus" ? " — lifetime" : ""}
+              </div>
+            ) : (
+              <button onClick={() => setShowContact(v => !v)} style={{ marginTop: 16, width: "100%", border: "none", cursor: "pointer", fontSize: 15, fontWeight: 800, color: "#000", padding: "15px 0", borderRadius: 12, background: `linear-gradient(90deg, ${C.blue}, ${C.purple}, ${C.yellow})`, boxShadow: `0 8px 24px ${C.purple}44` }}>
+                {ctaLabel} →
+              </button>
+            )}
+            {!plus && <div style={{ fontSize: 11.5, color: C.textDim, textAlign: "center", marginTop: 10 }}>Your journal and trade history always stay yours.</div>}
+          </div>
         </div>
-        <div style={{ overflowX: "auto", marginBottom: 22 }}>
-          <table style={{ width: "100%", borderCollapse: "collapse" }}>
-            <thead><tr>{["Feature", "Journal Basic", "Journal Plus"].map((h, i) => <th key={h} style={{ textAlign: i === 0 ? "left" : "center", padding: "8px 10px", fontSize: 11, color: C.textDim, fontWeight: 700, textTransform: "uppercase", borderBottom: `1px solid ${C.border}` }}>{h}</th>)}</tr></thead>
-            <tbody>
-              {FEATURES.map(([f, basic, plusVal]) => (
-                <tr key={f} style={{ borderBottom: `1px solid ${C.border}20` }}>
-                  <td style={{ padding: "9px 10px", fontSize: 13 }}>{f}</td>
-                  <td style={{ padding: "9px 10px", fontSize: 12.5, textAlign: "center", color: C.textMuted }}>{basic}</td>
-                  <td style={{ padding: "9px 10px", fontSize: 12.5, textAlign: "center", color: C.accent, fontWeight: 700 }}>{plusVal}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {plus ? (
-          <div style={{ background: C.accentDim, border: `1px solid ${C.accent}44`, borderRadius: 10, padding: "12px 14px", fontSize: 13, color: C.accent }}>✓ You're on Journal Plus.</div>
-        ) : (
-          <PlusContactBox email={state.currentUser?.email} />
-        )}
+
+        {!plus && showContact && <div style={{ marginTop: 18 }}><PlusContactBox email={state.currentUser?.email} /></div>}
       </div>
     </div>
   );
