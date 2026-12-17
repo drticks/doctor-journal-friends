@@ -381,7 +381,10 @@ const PROMO_ALL_FEATURES_FREE = false;
 // login record (app_metadata.plan), which only the project owner can change
 // (see the SQL in the setup notes). It is deliberately NOT read from the
 // journal data the user saves, because users can edit that themselves.
-const isPlus = (state) => PROMO_ALL_FEATURES_FREE || state.isDemo === true || state.currentUser?.plan === "plus";
+// plan_until (optional) is the date Plus ends. No date = lifetime. After the date
+// passes, the app treats the user as Journal Basic again, automatically.
+const plusIsActive = (u) => u?.plan === "plus" && (!u.planUntil || Date.now() < new Date(u.planUntil).getTime());
+const isPlus = (state) => PROMO_ALL_FEATURES_FREE || state.isDemo === true || plusIsActive(state.currentUser);
 const canAddTrade = (state) => isPlus(state) || state.trades.length < FREE_LIMITS.maxTrades;
 const canAddAccount = (state) => isPlus(state) || state.accounts.length < FREE_LIMITS.maxAccounts;
 const canAddSetup = (state) => isPlus(state) || state.strategies.length < FREE_LIMITS.maxSetups;
@@ -1491,7 +1494,7 @@ function AuthScreen({ state, dispatch, onDemo }) {
     const { data, error: err } = await supabase.auth.signInWithPassword({ email, password });
     setBusy(false);
     if (err) { setError(err.message); return; }
-    dispatch({ type: "LOGIN", user: { id: data.user.id, email: data.user.email, name: data.user.user_metadata?.name || data.user.email, plan: data.user.app_metadata?.plan } });
+    dispatch({ type: "LOGIN", user: { id: data.user.id, email: data.user.email, name: data.user.user_metadata?.name || data.user.email, plan: data.user.app_metadata?.plan, planUntil: data.user.app_metadata?.plan_until } });
   };
   const register = async () => {
     if (!name || !email || !password) { setError("All fields required."); return; }
@@ -1501,7 +1504,7 @@ function AuthScreen({ state, dispatch, onDemo }) {
     setBusy(false);
     if (err) { setError(err.message); return; }
     if (data.user && data.session) {
-      dispatch({ type: "REGISTER", user: { id: data.user.id, email: data.user.email, name, plan: data.user.app_metadata?.plan } });
+      dispatch({ type: "REGISTER", user: { id: data.user.id, email: data.user.email, name, plan: data.user.app_metadata?.plan, planUntil: data.user.app_metadata?.plan_until } });
     } else {
       setError("Account created — check your email to confirm it, then sign in with the same email and password.");
       setMode("login");
@@ -11413,7 +11416,7 @@ function Settings({ state, dispatch }) {
             <div style={{ fontSize: 12, color: C.textMuted, marginTop: 4 }}>
               {PROMO_ALL_FEATURES_FREE
                 ? `You're on ${isPlus(state) ? PLAN_NAME.plus : PLAN_NAME.free}, but every Journal Plus feature is free for everyone during our launch promo. Some features will move to a paid plan soon.`
-                : (isPlus(state) ? "Full access to every feature." : "Free plan — limited trades, accounts, setups and screenshots. Ask the journal admin about Plus.")}
+                : (isPlus(state) ? (state.currentUser?.planUntil ? `Full access until ${new Date(state.currentUser.planUntil).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}.` : "Full access to every feature — lifetime.") : "Free plan — limited trades, accounts, setups and screenshots. Ask the journal admin about Plus.")}
             </div>
           </div>
           <Btn variant={isPlus(state) ? "ghost" : "gradient"} onClick={() => dispatch({ type: "OPEN_MODAL", modal: "upgrade" })}>{isPlus(state) ? "View Plan" : "See what Plus includes"}</Btn>
@@ -12104,7 +12107,7 @@ export default function App() {
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user) {
-        dispatch({ type: "LOGIN", user: { id: session.user.id, email: session.user.email, name: session.user.user_metadata?.name || session.user.email, plan: session.user.app_metadata?.plan } });
+        dispatch({ type: "LOGIN", user: { id: session.user.id, email: session.user.email, name: session.user.user_metadata?.name || session.user.email, plan: session.user.app_metadata?.plan, planUntil: session.user.app_metadata?.plan_until } });
       }
       setAuthChecked(true);
     });
