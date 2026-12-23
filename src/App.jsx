@@ -446,6 +446,7 @@ const NAV_ICON_PATHS = {
   moon: <path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11Z" />,
   calendar: <><rect x="3" y="4.5" width="18" height="16" rx="2.5" /><path d="M3 9.5h18" /><path d="M8 2.5v4M16 2.5v4" /></>,
   news: <><rect x="3" y="5" width="14" height="15" rx="1.5" /><path d="M17 8h3a1 1 0 0 1 1 1v9.5a1.5 1.5 0 0 1-3 0V8Z" /><path d="M6.5 8.5h7M6.5 11.5h7M6.5 14.5h4" /></>,
+  friends: <><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6" /><circle cx="17" cy="9" r="2.6" /><path d="M17.5 14.2c2.4.2 4 2 4 5.3" /></>,
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18Z" /></>,
 };
 const NavIcon = ({ name, size = 16, color = "currentColor" }) => (
@@ -2859,6 +2860,410 @@ function TopHeader({ state, dispatch, setPage, page, syncStatus }) {
   );
 }
 
+// ─── FRIENDS (usernames, requests, red dot) ───────────────────────────────────
+// Needs the tables from supabase/stage1_friends.sql. Everything here talks to
+// Supabase with the signed-in user's own login, so the database rules decide
+// who can see what.
+function useIsNarrow(px = 760) {
+  const [n, setN] = useState(() => typeof window !== "undefined" && window.innerWidth <= px);
+  useEffect(() => {
+    const f = () => setN(window.innerWidth <= px);
+    window.addEventListener("resize", f);
+    return () => window.removeEventListener("resize", f);
+  }, [px]);
+  return n;
+}
+
+function useFriends(userId, enabled) {
+  const [d, setD] = useState({ loading: true, setupMissing: false, error: "", profile: null, rows: [], people: {} });
+  const timer = useRef(null);
+  const load = useCallback(async () => {
+    if (!userId) return;
+    const fail = (e) => {
+      const missing = /PGRST205|42P01|schema cache|does not exist/i.test(`${e.code || ""} ${e.message || ""}`);
+      setD(p => ({ ...p, loading: false, setupMissing: missing, error: missing ? "" : (e.message || "Could not load friends") }));
+    };
+    const pr = await supabase.from("profiles").select("*").eq("user_id", userId).maybeSingle();
+    if (pr.error) return fail(pr.error);
+    const rq = await supabase.from("friend_requests").select("*").order("created_at", { ascending: false });
+    if (rq.error) return fail(rq.error);
+    const rows = rq.data || [];
+    const ids = [...new Set(rows.map(r => (r.from_user === userId ? r.to_user : r.from_user)))];
+    const people = {};
+    if (ids.length) {
+      const pp = await supabase.from("profiles").select("user_id, username, display_name, avatar_url").in("user_id", ids);
+      (pp.data || []).forEach(p => { people[p.user_id] = p; });
+    }
+    setD({ loading: false, setupMissing: false, error: "", profile: pr.data || null, rows, people });
+  }, [userId]);
+  const loadSoon = useCallback(() => { clearTimeout(timer.current); timer.current = setTimeout(load, 250); }, [load]);
+
+  useEffect(() => {
+    if (!enabled || !userId) return;
+    load();
+    const ch = supabase.channel(`friends-${userId}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "friend_requests" }, loadSoon)
+      .subscribe();
+    const onVis = () => { if (document.visibilityState === "visible") loadSoon(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearTimeout(timer.current); document.removeEventListener("visibilitychange", onVis); supabase.removeChannel(ch); };
+  }, [enabled, userId, load, loadSoon]);
+
+  const incoming = d.rows.filter(r => r.to_user === userId && r.status === "pending");
+  const unseenAccepts = d.rows.filter(r => r.from_user === userId && r.status === "accepted" && !r.seen_by_sender);
+  return { ...d, reload: load, incoming, unseenAccepts, badge: incoming.length + unseenAccepts.length };
+}
+
+function FriendAvatar({ p, size = 40 }) {
+  const name = (p?.display_name || p?.username || "?").trim() || "?";
+  const [bad, setBad] = useState(false);
+  useEffect(() => { setBad(false); }, [p?.avatar_url]);
+  if (p?.avatar_url && !bad) {
+    return <img src={p.avatar_url} alt="" onError={() => setBad(true)} style={{ width: size, height: size, borderRadius: "50%", objectFit: "cover", flexShrink: 0, border: `1px solid ${C.border}` }} />;
+  }
+  return (
+    <div style={{ width: size, height: size, borderRadius: "50%", flexShrink: 0, background: `linear-gradient(135deg, ${C.accent}55, ${C.purple}55)`, color: C.text, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: size * 0.42 }}>
+      {name[0].toUpperCase()}
+    </div>
+  );
+}
+
+// Profile pictures are shrunk to 256×256 before upload (about 20 KB each).
+async function makeAvatarBlob(file) {
+  const img = await loadImageFromFile(file);
+  const S = 256;
+  const cv = document.createElement("canvas");
+  cv.width = S; cv.height = S;
+  drawImageCover(cv.getContext("2d"), img, 0, 0, S, S);
+  return await new Promise((res, rej) => cv.toBlob(b => (b ? res(b) : rej(new Error("Could not read that image"))), "image/jpeg", 0.85));
+}
+async function uploadAvatar(userId, file) {
+  const blob = await makeAvatarBlob(file);
+  const path = `${userId}/avatar.jpg`;
+  const { error } = await supabase.storage.from("avatars").upload(path, blob, { upsert: true, contentType: "image/jpeg", cacheControl: "3600" });
+  if (error) throw error;
+  return supabase.storage.from("avatars").getPublicUrl(path).data.publicUrl + "?v=" + Date.now();
+}
+
+function FriendsModalShell({ title, onClose, children }) {
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000c", zIndex: 300, display: "flex", alignItems: "flex-start", justifyContent: "center", padding: 16, overflowY: "auto" }} onClick={e => e.target === e.currentTarget && onClose()}>
+      <div className="fade-in" style={{ background: C.modalBg, border: `1px solid ${C.borderLight}`, borderRadius: 18, padding: 22, width: "100%", maxWidth: 420, margin: "auto" }}>
+        <div style={{ display: "flex", alignItems: "center", marginBottom: 16 }}>
+          <h3 style={{ flex: 1, fontSize: 18, fontWeight: 800 }}>{title}</h3>
+          <button onClick={onClose} style={{ background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 9, width: 32, height: 32, color: C.textMuted, fontSize: 19, cursor: "pointer" }}>×</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function AvatarPicker({ preview, p, onPick }) {
+  const ref = useRef(null);
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+      {preview
+        ? <img src={preview} alt="" style={{ width: 64, height: 64, borderRadius: "50%", objectFit: "cover", border: `1px solid ${C.border}` }} />
+        : <FriendAvatar p={p} size={64} />}
+      <input ref={ref} type="file" accept="image/*" style={{ display: "none" }} onChange={e => { const f = e.target.files?.[0]; if (f) onPick(f); e.target.value = ""; }} />
+      <Btn small variant="ghost" onClick={() => ref.current?.click()}>{preview || p?.avatar_url ? "Change picture" : "Add picture"}</Btn>
+    </div>
+  );
+}
+
+// First visit: pick a unique username.
+function FriendsSetup({ state, userId, onDone }) {
+  const [username, setUsername] = useState("");
+  const [name, setName] = useState(state.currentUser?.name || "");
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState("");
+  const [avail, setAvail] = useState(null); // null | checking | ok | taken | invalid
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const valid = /^[a-z0-9_.]{3,20}$/.test(username);
+
+  useEffect(() => {
+    if (!username) { setAvail(null); return; }
+    if (!valid) { setAvail("invalid"); return; }
+    setAvail("checking");
+    let dead = false;
+    const t = setTimeout(async () => {
+      const { data, error } = await supabase.rpc("find_profile", { p_username: username });
+      if (dead) return;
+      setAvail(error ? null : (data && data.length ? "taken" : "ok"));
+    }, 400);
+    return () => { dead = true; clearTimeout(t); };
+  }, [username, valid]);
+
+  const pick = (f) => { setFile(f); setPreview(URL.createObjectURL(f)); };
+  const save = async () => {
+    if (!valid || avail === "taken" || busy) return;
+    setBusy(true); setErr("");
+    let avatar_url = null;
+    try { if (file) avatar_url = await uploadAvatar(userId, file); }
+    catch (e) { setErr("Picture upload failed: " + (e.message || "try another image")); setBusy(false); return; }
+    const { error } = await supabase.from("profiles").insert({ user_id: userId, username, display_name: name.trim() || username, avatar_url });
+    setBusy(false);
+    if (error) {
+      if (error.code === "23505") { setAvail("taken"); setErr("This username is not available."); }
+      else if (error.code === "23514") setErr("Username must be 3–20 characters: letters, numbers, _ or .");
+      else setErr(error.message);
+      return;
+    }
+    onDone();
+  };
+  const hint = { checking: ["Checking…", C.textDim], ok: ["✓ Available", C.accent], taken: ["✗ This username is not available", C.red], invalid: ["3–20 characters: letters, numbers, _ or .", C.yellow] }[avail];
+
+  return (
+    <div style={{ height: "100%", overflowY: "auto", padding: 20 }}>
+      <div style={{ maxWidth: 440, margin: "0 auto" }}>
+        <Card style={{ padding: 26 }}>
+          <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 6 }}>Choose your username</h2>
+          <div style={{ fontSize: 13, color: C.textMuted, marginBottom: 20, lineHeight: 1.5 }}>Friends find you by this name. It's unique, so nobody else can use it, and it can't be changed later.</div>
+          <div style={{ marginBottom: 18 }}><AvatarPicker preview={preview} p={{ display_name: name }} onPick={pick} /></div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <Inp label="Display name" value={name} onChange={setName} placeholder="Your name" />
+            <div>
+              <Inp label="Username" value={username} onChange={v => setUsername(v.toLowerCase().replace(/^@/, "").replace(/[^a-z0-9_.]/g, "").slice(0, 20))} placeholder="e.g. the.y.trader" />
+              {hint && <div style={{ fontSize: 12, color: hint[1], marginTop: 6, fontWeight: 600 }}>{hint[0]}</div>}
+            </div>
+          </div>
+          {err && <div style={{ color: C.red, fontSize: 13, marginTop: 12 }}>{err}</div>}
+          <Btn variant="gradient" onClick={save} disabled={!valid || avail === "taken" || avail === "checking" || busy} style={{ width: "100%", justifyContent: "center", marginTop: 18 }}>{busy ? "Saving…" : "Save and continue"}</Btn>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function FriendsProfileEdit({ profile, userId, onClose, onSaved }) {
+  const [name, setName] = useState(profile.display_name || "");
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const save = async () => {
+    setBusy(true); setErr("");
+    try {
+      const patch = { display_name: name.trim() || profile.username };
+      if (file) patch.avatar_url = await uploadAvatar(userId, file);
+      const { error } = await supabase.from("profiles").update(patch).eq("user_id", userId);
+      if (error) throw error;
+      onSaved();
+    } catch (e) { setErr(e.message || "Could not save"); }
+    setBusy(false);
+  };
+  return (
+    <FriendsModalShell title="Edit profile" onClose={onClose}>
+      <div style={{ marginBottom: 16 }}><AvatarPicker preview={preview} p={profile} onPick={f => { setFile(f); setPreview(URL.createObjectURL(f)); }} /></div>
+      <Inp label="Display name" value={name} onChange={setName} />
+      <div style={{ fontSize: 12, color: C.textDim, margin: "10px 0 0" }}>Username: @{profile.username} (can't be changed)</div>
+      {err && <div style={{ color: C.red, fontSize: 13, marginTop: 10 }}>{err}</div>}
+      <Btn onClick={save} disabled={busy} style={{ width: "100%", justifyContent: "center", marginTop: 16 }}>{busy ? "Saving…" : "Save"}</Btn>
+    </FriendsModalShell>
+  );
+}
+
+function AddFriendModal({ userId, rows, onClose, onSent }) {
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [found, setFound] = useState(null);   // null | "none" | profile
+  const [sent, setSent] = useState(false);
+  const [err, setErr] = useState("");
+  const search = async () => {
+    const name = q.trim().replace(/^@/, "").toLowerCase();
+    if (!name) return;
+    setBusy(true); setErr(""); setSent(false); setFound(null);
+    const { data, error } = await supabase.rpc("find_profile", { p_username: name });
+    setBusy(false);
+    if (error) { setErr(error.message); return; }
+    setFound(data && data.length ? data[0] : "none");
+  };
+  const existing = found && found !== "none" ? rows.find(r => r.from_user === found.user_id || r.to_user === found.user_id) : null;
+  const status = !found || found === "none" ? "" :
+    found.user_id === userId ? "self" :
+    existing?.status === "accepted" ? "friends" :
+    existing?.from_user === userId ? "sent" :
+    existing ? "theysent" : "";
+  const send = async () => {
+    setBusy(true); setErr("");
+    const { error } = await supabase.from("friend_requests").insert({ from_user: userId, to_user: found.user_id });
+    setBusy(false);
+    if (error) { setErr(error.code === "23505" ? "A request already exists between you two." : error.message); return; }
+    setSent(true); onSent();
+  };
+  const note = { self: "That's you.", friends: "You're already friends.", sent: "Request already sent. Waiting for them to accept.", theysent: "They already sent you a request. Accept it from your list." }[status];
+  return (
+    <FriendsModalShell title="Add friend" onClose={onClose}>
+      <div style={{ display: "flex", gap: 8 }}>
+        <input value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === "Enter" && search()} placeholder="Type their exact username" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+          style={{ flex: 1, minWidth: 0, background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 8, color: C.text, padding: "10px 14px", fontSize: 14, outline: "none" }} />
+        <Btn small onClick={search} disabled={busy || !q.trim()}>Search</Btn>
+      </div>
+      {err && <div style={{ color: C.red, fontSize: 13, marginTop: 10 }}>{err}</div>}
+      {found === "none" && <div style={{ color: C.textMuted, fontSize: 13, marginTop: 14 }}>No user with that username. Check the spelling and try again.</div>}
+      {found && found !== "none" && (
+        <div style={{ marginTop: 16, background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 14, padding: 16, display: "flex", alignItems: "center", gap: 14 }}>
+          <FriendAvatar p={found} size={52} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontWeight: 800, fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{found.display_name || found.username}</div>
+            <div style={{ fontSize: 12.5, color: C.accent }}>@{found.username}</div>
+          </div>
+        </div>
+      )}
+      {found && found !== "none" && (
+        sent ? <div style={{ marginTop: 14, color: C.accent, fontWeight: 700, fontSize: 14 }}>✓ Request sent. You'll get a notification when they accept.</div>
+        : note ? <div style={{ marginTop: 14, color: C.textMuted, fontSize: 13 }}>{note}</div>
+        : <Btn onClick={send} disabled={busy} style={{ width: "100%", justifyContent: "center", marginTop: 14 }}>Send friend request</Btn>
+      )}
+    </FriendsModalShell>
+  );
+}
+
+function FriendsPage({ state, friends }) {
+  const userId = state.currentUser?.id;
+  const narrow = useIsNarrow(760);
+  const [selected, setSelected] = useState(null);
+  const [showAdd, setShowAdd] = useState(false);
+  const [showEdit, setShowEdit] = useState(false);
+  const [notices, setNotices] = useState([]);
+  const [busyId, setBusyId] = useState("");
+  const [actionErr, setActionErr] = useState("");
+
+  // "X accepted your request" — kept visible while you're on this page, and the red dot is cleared.
+  const acceptKey = friends.unseenAccepts.map(r => r.id).join(",");
+  useEffect(() => {
+    if (!acceptKey) return;
+    setNotices(n => [...new Set([...n, ...acceptKey.split(",")])]);
+    const t = setTimeout(async () => { await supabase.rpc("mark_friend_accepts_seen"); friends.reload(); }, 1500);
+    return () => clearTimeout(t);
+  }, [acceptKey]);
+
+  const Wrap = ({ children }) => <div style={{ height: "100%", overflowY: "auto", padding: 20 }}><div style={{ maxWidth: 560, margin: "0 auto" }}>{children}</div></div>;
+  if (state.isDemo) return <Wrap><Card><div style={{ fontWeight: 800, marginBottom: 6 }}>Friends isn't available in demo mode</div><div style={{ color: C.textMuted, fontSize: 13 }}>Create a free account to add friends.</div></Card></Wrap>;
+  if (friends.setupMissing) return <Wrap><Card><div style={{ fontWeight: 800, marginBottom: 6 }}>Friends needs a one-time setup</div><div style={{ color: C.textMuted, fontSize: 13, lineHeight: 1.6 }}>The journal admin needs to run <b>supabase/stage1_friends.sql</b> in the Supabase SQL Editor. Then reload this page.</div></Card></Wrap>;
+  if (friends.error) return <Wrap><Card><div style={{ fontWeight: 800, marginBottom: 6, color: C.red }}>Couldn't load Friends</div><div style={{ color: C.textMuted, fontSize: 13, marginBottom: 12 }}>{friends.error}</div><Btn small onClick={friends.reload}>Try again</Btn></Card></Wrap>;
+  if (friends.loading) return <Wrap><div style={{ color: C.textDim, fontSize: 14 }}>Loading…</div></Wrap>;
+  if (!friends.profile) return <FriendsSetup state={state} userId={userId} onDone={friends.reload} />;
+
+  const me = friends.profile;
+  const other = r => friends.people[r.from_user === userId ? r.to_user : r.from_user];
+  const sent = friends.rows.filter(r => r.from_user === userId && r.status === "pending" && other(r));
+  const incoming = friends.incoming.filter(r => other(r));
+  const accepted = friends.rows.filter(r => r.status === "accepted").map(r => ({ row: r, p: other(r) })).filter(x => x.p)
+    .sort((a, b) => (a.p.display_name || a.p.username).localeCompare(b.p.display_name || b.p.username));
+  const selectedItem = accepted.find(x => x.row.id === selected);
+  const noticeItems = friends.rows.filter(r => notices.includes(r.id) && other(r));
+
+  const accept = async (r) => {
+    setBusyId(r.id); setActionErr("");
+    const { error } = await supabase.rpc("accept_friend_request", { p_id: r.id });
+    if (error) setActionErr(error.message);
+    await friends.reload(); setBusyId("");
+  };
+  const remove = async (r, confirmText) => {
+    if (confirmText && !window.confirm(confirmText)) return;
+    setBusyId(r.id); setActionErr("");
+    const { error } = await supabase.from("friend_requests").delete().eq("id", r.id);
+    if (error) setActionErr(error.message);
+    if (selected === r.id) setSelected(null);
+    await friends.reload(); setBusyId("");
+  };
+
+  const Label = ({ children, count }) => (
+    <div style={{ fontSize: 10, color: C.textDim, fontWeight: 800, letterSpacing: 1.4, textTransform: "uppercase", padding: "14px 16px 6px", display: "flex", gap: 6 }}>{children}{count > 0 && <span style={{ color: C.red }}>{count}</span>}</div>
+  );
+  const PersonRow = ({ p, right, onClick, active, sub }) => (
+    <div onClick={onClick} style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 16px", cursor: onClick ? "pointer" : "default", background: active ? C.accentDim : "transparent", borderLeft: `3px solid ${active ? C.accent : "transparent"}` }}>
+      <FriendAvatar p={p} size={42} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontWeight: 700, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.display_name || p.username}</div>
+        <div style={{ fontSize: 12, color: C.textDim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sub || `@${p.username}`}</div>
+      </div>
+      {right}
+    </div>
+  );
+
+  const left = (
+    <div style={{ width: narrow ? "100%" : 340, flexShrink: 0, borderRight: narrow ? "none" : `1px solid ${C.border}`, display: "flex", flexDirection: "column", minHeight: 0, background: C.surface }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 16px", borderBottom: `1px solid ${C.border}` }}>
+        <div onClick={() => setShowEdit(true)} style={{ cursor: "pointer" }} title="Edit profile"><FriendAvatar p={me} size={44} /></div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontWeight: 800, fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{me.display_name || me.username}</div>
+          <div style={{ fontSize: 12, color: C.accent }}>@{me.username}</div>
+        </div>
+        <Btn small onClick={() => setShowAdd(true)}>+ Add friend</Btn>
+      </div>
+      <div style={{ flex: 1, overflowY: "auto", minHeight: 0, paddingBottom: 12 }}>
+        {actionErr && <div style={{ color: C.red, fontSize: 12.5, padding: "10px 16px" }}>{actionErr}</div>}
+        {noticeItems.length > 0 && <>
+          <Label>New</Label>
+          {noticeItems.map(r => (
+            <PersonRow key={r.id} p={other(r)} sub="accepted your friend request 🎉" onClick={() => { setSelected(r.id); setNotices(n => n.filter(x => x !== r.id)); }}
+              right={<button onClick={e => { e.stopPropagation(); setNotices(n => n.filter(x => x !== r.id)); }} style={{ background: "none", border: "none", color: C.textDim, fontSize: 18, cursor: "pointer" }}>×</button>} />
+          ))}
+        </>}
+        {incoming.length > 0 && <>
+          <Label count={incoming.length}>Friend requests</Label>
+          {incoming.map(r => (
+            <PersonRow key={r.id} p={other(r)} right={
+              <div style={{ display: "flex", gap: 6 }}>
+                <Btn small onClick={() => accept(r)} disabled={busyId === r.id} style={{ padding: "6px 12px" }}>Accept</Btn>
+                <Btn small variant="ghost" onClick={() => remove(r)} disabled={busyId === r.id} style={{ padding: "6px 12px" }}>Decline</Btn>
+              </div>} />
+          ))}
+        </>}
+        {sent.length > 0 && <>
+          <Label>Sent requests</Label>
+          {sent.map(r => (
+            <PersonRow key={r.id} p={other(r)} sub="Waiting for them to accept" right={<Btn small variant="ghost" onClick={() => remove(r)} disabled={busyId === r.id} style={{ padding: "6px 12px" }}>Cancel</Btn>} />
+          ))}
+        </>}
+        <Label>Friends</Label>
+        {accepted.length === 0
+          ? <div style={{ padding: "8px 16px", fontSize: 13, color: C.textDim, lineHeight: 1.5 }}>No friends yet. Tap <b>+ Add friend</b> and type a username.</div>
+          : accepted.map(({ row, p }) => <PersonRow key={row.id} p={p} active={selected === row.id} onClick={() => setSelected(row.id)} />)}
+      </div>
+    </div>
+  );
+
+  const right = (
+    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
+      {selectedItem ? (
+        <>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", borderBottom: `1px solid ${C.border}`, background: C.surface }}>
+            {narrow && <button onClick={() => setSelected(null)} style={{ background: "none", border: "none", color: C.text, fontSize: 22, cursor: "pointer", padding: 0 }}>←</button>}
+            <FriendAvatar p={selectedItem.p} size={40} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontWeight: 800, fontSize: 15 }}>{selectedItem.p.display_name || selectedItem.p.username}</div>
+              <div style={{ fontSize: 12, color: C.accent }}>@{selectedItem.p.username}</div>
+            </div>
+          </div>
+          <div style={{ flex: 1, overflowY: "auto", padding: 24, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", gap: 10 }}>
+            <FriendAvatar p={selectedItem.p} size={96} />
+            <div style={{ fontWeight: 800, fontSize: 18 }}>{selectedItem.p.display_name || selectedItem.p.username}</div>
+            <div style={{ fontSize: 13, color: C.textMuted }}>Friends since {new Date(selectedItem.row.responded_at || selectedItem.row.created_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}</div>
+            <div style={{ fontSize: 13, color: C.textDim, maxWidth: 320, lineHeight: 1.6, marginTop: 8 }}>💬 Chat, calls and calendar sharing are coming in the next updates. They will open right here.</div>
+            <Btn small variant="danger" onClick={() => remove(selectedItem.row, `Remove ${selectedItem.p.display_name || selectedItem.p.username} from your friends?`)} style={{ marginTop: 14 }}>Remove friend</Btn>
+          </div>
+        </>
+      ) : (
+        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: C.textDim, fontSize: 14, textAlign: "center", padding: 24 }}>Select a friend to see their profile</div>
+      )}
+    </div>
+  );
+
+  return (
+    <div style={{ display: "flex", height: "100%", minHeight: 0 }}>
+      {(!narrow || !selectedItem) && left}
+      {(!narrow || selectedItem) && right}
+      {showAdd && <AddFriendModal userId={userId} rows={friends.rows} onClose={() => setShowAdd(false)} onSent={friends.reload} />}
+      {showEdit && <FriendsProfileEdit profile={me} userId={userId} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); friends.reload(); }} />}
+    </div>
+  );
+}
+
 // ─── SIDEBAR ──────────────────────────────────────────────────────────────────
 const NAV = [
   { id: "dashboard", icon: <NavIcon name="dashboard" />, label: "Dashboard" },
@@ -2867,6 +3272,7 @@ const NAV = [
   { id: "checklist", icon: <NavIcon name="checklist" />, label: "Checklist" },
   { id: "news", icon: <NavIcon name="news" />, label: "News" },
   { id: "markethours", icon: <NavIcon name="globe" />, label: "Market Hours" },
+  { id: "friends", icon: <NavIcon name="friends" />, label: "Friends" },
   { id: "strategies", icon: <NavIcon name="strategies" />, label: "Playbook" },
   { id: "analytics", icon: <NavIcon name="analytics" />, label: "Analytics", plus: true },
   { id: "myrecord", icon: <NavIcon name="myrecord" />, label: "My Record", plus: true },
@@ -2879,11 +3285,12 @@ const NAV = [
 // Nav items grouped into labeled sections for the redesigned sidebar.
 const NAV_GROUPS = [
   { label: "Overview", ids: ["dashboard", "journal", "preparation", "checklist", "news", "markethours"] },
+  { label: "Community", ids: ["friends"] },
   { label: "Growth", ids: ["strategies", "analytics", "myrecord"] },
   { label: "Journal Plus", ids: ["mynotes", "emotions", "finances", "livecapital"] },
 ];
 
-function Sidebar({ page, setPage, state, dispatch, mobileNavOpen, onClose }) {
+function Sidebar({ page, setPage, state, dispatch, mobileNavOpen, onClose, friendsBadge = 0 }) {
   const ritualDue = state.ritual?.enabled !== false && !state.ritualLog?.[ritualKeyFor(new Date())];
   const navItems = NAV.filter(n => n.id !== "preparation" || state.ritual?.enabled !== false);
   const byId = Object.fromEntries(navItems.map(n => [n.id, n]));
@@ -2903,6 +3310,7 @@ function Sidebar({ page, setPage, state, dispatch, mobileNavOpen, onClose }) {
       onMouseLeave={e => { if (page !== n.id) e.currentTarget.style.background = "transparent"; }}>
       <span style={{ width: 18, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, opacity: page === n.id ? 1 : 0.75 }}>{n.icon}</span>
       <span style={{ flex: 1 }}>{n.label}</span>
+      {n.id === "friends" && friendsBadge > 0 && <span style={{ minWidth: 18, height: 18, padding: "0 5px", borderRadius: 9, background: C.red, color: "#fff", fontSize: 10.5, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, boxShadow: `0 0 6px ${C.red}` }}>{friendsBadge > 9 ? "9+" : friendsBadge}</span>}
       {n.id === "preparation" && ritualDue && <span style={{ width: 7, height: 7, borderRadius: "50%", background: C.red, flexShrink: 0, boxShadow: `0 0 6px ${C.red}` }} />}
       {n.plus && !isPlus(state) && <PlusBadge small />}
     </div>
@@ -12184,6 +12592,7 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState("saved"); // "saved" | "pending" | "saving" | "error" | "blocked"
   const [loadError, setLoadError] = useState(null);
   const [retryTick, setRetryTick] = useState(0);
+  const friends = useFriends(state.currentUser?.id, !!state.currentUser && !state.isDemo && cloudLoaded);
   // True only when the cloud genuinely returned "no row for this user" (even
   // after loadCloudStateWithRetry's built-in retry) AND there's no local
   // backup to recover from. This pauses the app on a confirmation screen
@@ -12497,6 +12906,7 @@ export default function App() {
     emotions: gatedPage("emotions", <EmotionsScore state={state} dispatch={dispatch} setPage={setPage} />, "Edge Score is a Journal Plus feature", "Track your Behavioral Edge Score, emotional patterns, and coaching insights."),
     finances: gatedPage("finances", <Finances state={state} dispatch={dispatch} />, "Prop Firm Tracker is a Journal Plus feature", "Track evaluation costs, payouts, ROI, and breached accounts across every prop firm."),
     livecapital: gatedPage("livecapital", <LiveCapital state={state} dispatch={dispatch} setPage={setPage} />, "Live Capital is a Journal Plus feature", "Track live account drawdown, risk buffer, growth pacing, and capital rules."),
+    friends: <FriendsPage state={state} friends={friends} />,
     settings: <Settings state={state} dispatch={dispatch} />,
   };
 
@@ -12532,10 +12942,10 @@ export default function App() {
         {state.isDemo ? <DemoModeBanner dispatch={dispatch} /> : <PlanAnnouncementBanner />}
         <TopHeader state={state} dispatch={dispatch} setPage={setPage} page={page} syncStatus={syncStatus} />
         <div className="app-shell" style={{ display: "flex", flex: 1, overflow: "hidden", minHeight: 0 }}>
-          <Sidebar page={page} setPage={setPage} state={state} dispatch={dispatch} mobileNavOpen={mobileNavOpen} onClose={() => setMobileNavOpen(false)} />
+          <Sidebar page={page} setPage={setPage} state={state} dispatch={dispatch} mobileNavOpen={mobileNavOpen} onClose={() => setMobileNavOpen(false)} friendsBadge={friends.badge} />
           <div className="app-main" style={{ flex: 1, overflow: "hidden", display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
             <div className="mobile-topbar">
-              <button onClick={() => setMobileNavOpen(true)} aria-label="Open menu" style={{ background: "none", border: "none", color: C.text, fontSize: 22, cursor: "pointer", padding: "4px 6px" }}>☰</button>
+              <button onClick={() => setMobileNavOpen(true)} aria-label="Open menu" style={{ background: "none", border: "none", color: C.text, fontSize: 22, cursor: "pointer", padding: "4px 6px", position: "relative" }}>☰{friends.badge > 0 && <span style={{ position: "absolute", top: 2, right: 0, width: 9, height: 9, borderRadius: "50%", background: C.red, boxShadow: `0 0 6px ${C.red}` }} />}</button>
               <div style={{ fontWeight: 700, fontSize: 15, display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflow: "hidden" }}><span>{currentNav?.icon}</span><span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{currentNav?.label}</span></div>
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
                 <ThemeModeToggle state={state} dispatch={dispatch} />
