@@ -2960,7 +2960,17 @@ function useFriends(userId, enabled) {
       const now = Date.now();
       setMsgs(m => { const f = m.filter(x => new Date(x.expires_at).getTime() > now); return f.length === m.length ? m : f; });
     }, 15000);
-    const purge = () => { supabase.rpc("purge_expired_messages").then(() => {}, () => {}); };
+    const purge = async () => {
+      try {
+        await supabase.rpc("purge_expired_messages");
+        const q = await supabase.rpc("voice_cleanup_list");
+        const paths = Array.isArray(q.data) ? q.data.map(x => (typeof x === "string" ? x : Object.values(x || {})[0])).filter(Boolean) : [];
+        if (paths.length) {
+          await supabase.storage.from("voice-notes").remove(paths);
+          await supabase.rpc("voice_cleanup_done", { p_paths: paths });
+        }
+      } catch (e) { /* best effort */ }
+    };
     purge();
     const purgeTimer = setInterval(purge, 10 * 60 * 1000);
     return () => { document.removeEventListener("visibilitychange", onVis); clearInterval(drop); clearInterval(purgeTimer); supabase.removeChannel(ch); };
@@ -3065,6 +3075,22 @@ function useFriends(userId, enabled) {
     return { ok: true };
   }, []);
 
+  const sendVoice = useCallback(async (toId, blob, secs) => {
+    const mime = (blob.type || "audio/webm").split(";")[0];
+    const ext = mime.includes("mp4") || mime.includes("aac") || mime.includes("m4a") ? "m4a" : mime.includes("ogg") ? "ogg" : mime.includes("mpeg") ? "mp3" : "webm";
+    const id = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const path = `${userId}/${id}.${ext}`;
+    const up = await supabase.storage.from("voice-notes").upload(path, blob, { contentType: mime, cacheControl: "3600" });
+    if (up.error) return { ok: false, error: /bucket not found/i.test(up.error.message) ? "Voice messages need a one-time setup (stage3_voice.sql)." : up.error.message };
+    const { data, error } = await supabase.from("messages").insert({ receiver: toId, body: "🎤 Voice message", audio_path: path, audio_secs: Math.max(1, Math.min(61, Math.round(secs))) }).select().single();
+    if (error) {
+      await supabase.storage.from("voice-notes").remove([path]);
+      return { ok: false, error: /audio_path|schema cache/i.test(error.message) ? "Voice messages need a one-time setup (stage3_voice.sql)." : error.message };
+    }
+    setMsgs(m => (m.some(x => x.id === data.id) ? m : [...m, data]));
+    return { ok: true };
+  }, [userId]);
+
   const markRead = useCallback(async (friendId) => {
     const has = msgsRef.current.some(m => m.sender === friendId && m.receiver === userId && !m.read_at);
     if (!has) return;
@@ -3084,7 +3110,7 @@ function useFriends(userId, enabled) {
   const unseenAccepts = d.rows.filter(r => r.from_user === userId && r.status === "accepted" && !r.seen_by_sender);
   return {
     ...d, reload: load, incoming, unseenAccepts,
-    msgs, chatReady, sendMessage, markRead, unreadBy, unreadTotal,
+    msgs, chatReady, sendMessage, sendVoice, markRead, unreadBy, unreadTotal,
     showStatus, setShowStatus, statusOf,
     badge: incoming.length + unseenAccepts.length + unreadTotal,
   };
@@ -3118,6 +3144,41 @@ function statusLine(st) {
   return `last seen ${l === "Today" ? "today" : l === "Yesterday" ? "yesterday" : "on " + l} at ${fmtClock(st.lastSeen)}`;
 }
 
+const fmtDur = (n) => `${Math.floor(n / 60)}:${String(Math.round(n % 60)).padStart(2, "0")}`;
+
+// Plays one voice message. The audio link is created only when you tap play and stops working when the message expires.
+function VoiceBubble({ m }) {
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const play = async () => {
+    setBusy(true); setErr("");
+    const left = Math.floor((new Date(m.expires_at).getTime() - Date.now()) / 1000);
+    if (left < 5) { setErr("This voice message has expired."); setBusy(false); return; }
+    const { data, error } = await supabase.storage.from("voice-notes").createSignedUrl(m.audio_path, Math.min(left, 3600));
+    if (error || !data?.signedUrl) setErr("Could not load the audio."); else setUrl(data.signedUrl);
+    setBusy(false);
+  };
+  if (url) return <audio src={url} controls autoPlay preload="auto" style={{ height: 36, maxWidth: "100%", display: "block" }} />;
+  return (
+    <div>
+      <button onClick={play} disabled={busy} style={{ display: "flex", alignItems: "center", gap: 10, background: "none", border: "none", color: C.text, cursor: "pointer", padding: 0, fontSize: 14 }}>
+        <span style={{ width: 32, height: 32, borderRadius: "50%", background: C.accent, color: "#000", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13 }}>{busy ? "…" : "▶"}</span>
+        <span>Voice message · {fmtDur(m.audio_secs || 0)}</span>
+      </button>
+      {err && <div style={{ color: C.red, fontSize: 11.5, marginTop: 4 }}>{err}</div>}
+    </div>
+  );
+}
+
+const VOICE_MAX_SECS = 60;
+function pickRecorderMime() {
+  if (typeof MediaRecorder === "undefined") return null;
+  const list = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+  for (const t of list) { try { if (MediaRecorder.isTypeSupported(t)) return t; } catch (e) {} }
+  return "";
+}
+
 function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
   const fid = friend.p.user_id;
   const list = useMemo(() => friends.msgs.filter(m => (m.sender === fid && m.receiver === userId) || (m.sender === userId && m.receiver === fid)), [friends.msgs, fid, userId]);
@@ -3127,6 +3188,58 @@ function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const endRef = useRef(null);
+  const [rec, setRec] = useState(null); // null | { secs }
+  const recRef = useRef({ mr: null, chunks: [], stream: null, t0: 0, tick: null, cancelled: false });
+
+  const stopStream = () => {
+    const r = recRef.current;
+    clearInterval(r.tick); r.tick = null;
+    if (r.stream) r.stream.getTracks().forEach(t => t.stop());
+    r.stream = null;
+  };
+  const startRec = async () => {
+    setErr("");
+    const mime = pickRecorderMime();
+    if (mime === null || !navigator.mediaDevices?.getUserMedia) { setErr("Your browser can't record audio here."); return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) { setErr("Microphone is blocked. Allow the microphone for this site in your browser settings."); return; }
+    const r = recRef.current;
+    r.chunks = []; r.cancelled = false; r.stream = stream;
+    let mr;
+    try { mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+    catch (e) { stopStream(); setErr("Could not start recording."); return; }
+    r.mr = mr;
+    mr.ondataavailable = (e) => { if (e.data && e.data.size) r.chunks.push(e.data); };
+    mr.onstop = async () => {
+      const secs = (Date.now() - r.t0) / 1000;
+      const type = mr.mimeType || mime || "audio/webm";
+      stopStream(); setRec(null);
+      if (r.cancelled) return;
+      if (secs < 1) { setErr("Too short. Hold on a little longer."); return; }
+      const blob = new Blob(r.chunks, { type });
+      if (blob.size > 3 * 1024 * 1024) { setErr("That recording is too big."); return; }
+      setBusy(true);
+      const res = await friends.sendVoice(fid, blob, Math.min(secs, VOICE_MAX_SECS));
+      if (!res.ok) setErr(res.error || "Could not send the voice message");
+      setBusy(false);
+    };
+    r.t0 = Date.now();
+    mr.start();
+    setRec({ secs: 0 });
+    r.tick = setInterval(() => {
+      const s0 = (Date.now() - r.t0) / 1000;
+      if (s0 >= VOICE_MAX_SECS) { try { mr.state !== "inactive" && mr.stop(); } catch (e) {} return; }
+      setRec({ secs: s0 });
+    }, 250);
+  };
+  const finishRec = (send) => {
+    const r = recRef.current;
+    r.cancelled = !send;
+    try { if (r.mr && r.mr.state !== "inactive") r.mr.stop(); else { stopStream(); setRec(null); } } catch (e) { stopStream(); setRec(null); }
+  };
+  // Leaving the chat (or the page) while recording throws the recording away
+  useEffect(() => () => { const r = recRef.current; r.cancelled = true; try { if (r.mr && r.mr.state !== "inactive") r.mr.stop(); } catch (e) {} stopStream(); }, [fid]);
 
   useEffect(() => { setText(""); setErr(""); }, [fid]);
   useEffect(() => { endRef.current && endRef.current.scrollIntoView({ block: "end" }); }, [list.length, fid]);
@@ -3175,7 +3288,7 @@ function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
             <React.Fragment key={m.id}>
               {sep && <div style={{ alignSelf: "center", fontSize: 11, color: C.textDim, margin: "10px 0 4px", fontWeight: 700 }}>{dl}</div>}
               <div style={{ alignSelf: mine ? "flex-end" : "flex-start", maxWidth: "78%", background: mine ? C.accentDim : C.surfaceHigh, border: `1px solid ${mine ? C.accent + "55" : C.border}`, borderRadius: 12, padding: "7px 11px", fontSize: 14, lineHeight: 1.45, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-                {m.body}
+                {m.audio_path ? <VoiceBubble m={m} /> : m.body}
                 <div style={{ fontSize: 10.5, color: C.textDim, textAlign: "right", marginTop: 2 }}>
                   {fmtClock(m.created_at)}{mine && <span style={{ marginLeft: 5, color: m.read_at ? C.accent2 : C.textDim }}>{m.read_at ? "✓✓" : "✓"}</span>}
                 </div>
@@ -3187,15 +3300,28 @@ function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
         <div ref={endRef} />
       </div>
       {err && <div style={{ color: C.red, fontSize: 12.5, padding: "6px 16px 0" }}>{err}</div>}
-      <div style={{ display: "flex", gap: 8, padding: "10px 12px", borderTop: `1px solid ${C.border}`, background: C.surface, alignItems: "flex-end" }}>
-        <textarea
-          value={text} disabled={!friends.chatReady} rows={1} maxLength={2000} placeholder={friends.chatReady ? "Type a message" : "Chat is not set up yet"}
-          onChange={e => setText(e.target.value)}
-          onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !narrow) { e.preventDefault(); send(); } }}
-          style={{ flex: 1, resize: "none", maxHeight: 120, minHeight: 40, background: C.surfaceHigh, color: C.text, border: `1px solid ${C.border}`, borderRadius: 12, padding: "10px 12px", fontSize: 14, fontFamily: "inherit", outline: "none", boxSizing: "border-box" }}
-        />
-        <Btn onClick={send} disabled={busy || !text.trim() || !friends.chatReady} style={{ height: 40 }}>Send</Btn>
-      </div>
+      {rec ? (
+        <div style={{ display: "flex", gap: 10, padding: "10px 12px", borderTop: `1px solid ${C.border}`, background: C.surface, alignItems: "center" }}>
+          <Btn small variant="ghost" onClick={() => finishRec(false)} style={{ height: 40 }}>✕ Cancel</Btn>
+          <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, justifyContent: "center", fontSize: 15, fontWeight: 700 }}>
+            <span style={{ width: 10, height: 10, borderRadius: "50%", background: C.red }} />
+            {fmtDur(rec.secs)} <span style={{ color: C.textDim, fontWeight: 500, fontSize: 12 }}>/ 1:00</span>
+          </div>
+          <Btn onClick={() => finishRec(true)} style={{ height: 40 }}>Send</Btn>
+        </div>
+      ) : (
+        <div style={{ display: "flex", gap: 8, padding: "10px 12px", borderTop: `1px solid ${C.border}`, background: C.surface, alignItems: "flex-end" }}>
+          <textarea
+            value={text} disabled={!friends.chatReady} rows={1} maxLength={2000} placeholder={friends.chatReady ? "Type a message" : "Chat is not set up yet"}
+            onChange={e => setText(e.target.value)}
+            onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !narrow) { e.preventDefault(); send(); } }}
+            style={{ flex: 1, resize: "none", maxHeight: 120, minHeight: 40, background: C.surfaceHigh, color: C.text, border: `1px solid ${C.border}`, borderRadius: 12, padding: "10px 12px", fontSize: 14, fontFamily: "inherit", outline: "none", boxSizing: "border-box" }}
+          />
+          {text.trim()
+            ? <Btn onClick={send} disabled={busy || !friends.chatReady} style={{ height: 40 }}>Send</Btn>
+            : <Btn onClick={startRec} disabled={busy || !friends.chatReady} style={{ height: 40 }} title="Record a voice message">🎤</Btn>}
+        </div>
+      )}
     </>
   );
 }
@@ -3523,7 +3649,7 @@ function FriendsPage({ state, friends }) {
           ? <div style={{ padding: "8px 16px", fontSize: 13, color: C.textDim, lineHeight: 1.5 }}>No friends yet. Tap <b>+ Add friend</b> and type a username.</div>
           : accepted.map(({ row, p, last }) => {
               const un = friends.unreadBy[p.user_id] || 0;
-              const preview = last ? `${last.sender === userId ? "You: " : ""}${last.body}` : null;
+              const preview = last ? `${last.sender === userId ? "You: " : ""}${last.audio_path ? `🎤 Voice message (${fmtDur(last.audio_secs || 0)})` : last.body}` : null;
               return (
                 <PersonRow key={row.id} p={p} st={friends.statusOf(p.user_id)} active={selected === row.id} onClick={() => setSelected(row.id)} sub={preview}
                   right={last ? (
