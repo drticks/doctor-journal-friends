@@ -3180,7 +3180,7 @@ function pickRecorderMime() {
   return "";
 }
 
-function ChatPanel({ userId, friend, friends, calls, narrow, onBack, onRemove }) {
+function ChatPanel({ userId, friend, friends, calls, onCalendar, narrow, onBack, onRemove }) {
   const fid = friend.p.user_id;
   const list = useMemo(() => friends.msgs.filter(m => (m.sender === fid && m.receiver === userId) || (m.sender === userId && m.receiver === fid)), [friends.msgs, fid, userId]);
   const unread = friends.unreadBy[fid] || 0;
@@ -3276,6 +3276,7 @@ function ChatPanel({ userId, friend, friends, calls, narrow, onBack, onRemove })
           <div style={{ fontWeight: 800, fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{friend.p.display_name || friend.p.username}</div>
           <div style={{ fontSize: 12, color: st?.state === "online" ? C.accent2 : C.textDim }}>{statusLine(st) || `@${friend.p.username}`}</div>
         </div>
+        {onCalendar && <button onClick={onCalendar} title="View their trading calendar" aria-label="Calendar" style={{ background: "none", border: `1px solid ${C.border}`, borderRadius: 10, width: 38, height: 34, fontSize: 16, cursor: "pointer", color: C.text }}>📅</button>}
         {calls && calls.supported && <>
           <button onClick={() => dial(false)} title="Audio call" aria-label="Audio call" style={{ background: "none", border: `1px solid ${C.border}`, borderRadius: 10, width: 38, height: 34, fontSize: 16, cursor: "pointer", color: C.text }}>📞</button>
           <button onClick={() => dial(true)} title="Video call" aria-label="Video call" style={{ background: "none", border: `1px solid ${C.border}`, borderRadius: 10, width: 38, height: 34, fontSize: 16, cursor: "pointer", color: C.text }}>🎥</button>
@@ -3460,9 +3461,10 @@ function FriendsSetup({ state, userId, onDone }) {
   );
 }
 
-function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, onClose, onSaved }) {
+function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, calShare, onClose, onSaved }) {
   const [name, setName] = useState(profile.display_name || "");
   const [show, setShow] = useState(showStatus !== false);
+  const [shareCal, setShareCal] = useState(!!calShare?.shared);
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState("");
   const [busy, setBusy] = useState(false);
@@ -3475,6 +3477,7 @@ function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, onClose
       const { error } = await supabase.from("profiles").update(patch).eq("user_id", userId);
       if (error) throw error;
       if (onShowStatus && show !== (showStatus !== false)) { const r = await onShowStatus(show); if (r && !r.ok) throw new Error(r.error || "Could not save status setting"); }
+      if (calShare && calShare.ready && shareCal !== !!calShare.shared) { const r = await calShare.setSharing(shareCal); if (!r.ok) throw new Error(r.error || "Could not change calendar sharing"); }
       onSaved();
     } catch (e) { setErr(e.message || "Could not save"); }
     setBusy(false);
@@ -3488,6 +3491,12 @@ function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, onClose
         <input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)} style={{ marginTop: 3 }} />
         <span>Show my online status and last seen to my friends. If this is off, you won't see theirs either.</span>
       </label>
+      {calShare && (
+        <label style={{ display: "flex", gap: 10, alignItems: "flex-start", marginTop: 12, fontSize: 13, color: C.textMuted, lineHeight: 1.5, cursor: calShare.ready ? "pointer" : "default", opacity: calShare.ready ? 1 : 0.6 }}>
+          <input type="checkbox" checked={shareCal} disabled={!calShare.ready} onChange={e => setShareCal(e.target.checked)} style={{ marginTop: 3 }} />
+          <span><b style={{ color: C.text }}>Share my trading calendar with my friends (view only).</b> They can see your last 24 months of trades: results, notes, screenshots and calendar notes. They can't change anything. Turning this off deletes the shared copy.{!calShare.ready && <i> Needs stage5_calendar.sql first.</i>}</span>
+        </label>
+      )}
       {err && <div style={{ color: C.red, fontSize: 13, marginTop: 10 }}>{err}</div>}
       <Btn onClick={save} disabled={busy} style={{ width: "100%", justifyContent: "center", marginTop: 16 }}>{busy ? "Saving…" : "Save"}</Btn>
     </FriendsModalShell>
@@ -3550,12 +3559,13 @@ function AddFriendModal({ userId, rows, onClose, onSent }) {
   );
 }
 
-function FriendsPage({ state, friends, calls }) {
+function FriendsPage({ state, friends, calls, calShare }) {
   const userId = state.currentUser?.id;
   const narrow = useIsNarrow(760);
   const [selected, setSelected] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
+  const [calFor, setCalFor] = useState(null);
   const [notices, setNotices] = useState([]);
   const [busyId, setBusyId] = useState("");
   const [actionErr, setActionErr] = useState("");
@@ -3678,7 +3688,7 @@ function FriendsPage({ state, friends, calls }) {
   const right = (
     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
       {selectedItem ? (
-        <ChatPanel key={selectedItem.p.user_id} userId={userId} friend={selectedItem} friends={friends} calls={calls} narrow={narrow}
+        <ChatPanel key={selectedItem.p.user_id} userId={userId} friend={selectedItem} friends={friends} calls={calls} onCalendar={() => setCalFor(selectedItem)} narrow={narrow}
           onBack={() => setSelected(null)}
           onRemove={() => remove(selectedItem.row, `Remove ${selectedItem.p.display_name || selectedItem.p.username} from your friends? Your chat with them will be deleted.`)} />
       ) : (
@@ -3692,7 +3702,8 @@ function FriendsPage({ state, friends, calls }) {
       {(!narrow || !selectedItem) && left}
       {(!narrow || selectedItem) && right}
       {showAdd && <AddFriendModal userId={userId} rows={friends.rows} onClose={() => setShowAdd(false)} onSent={friends.reload} />}
-      {showEdit && <FriendsProfileEdit profile={me} userId={userId} showStatus={friends.showStatus} onShowStatus={friends.setShowStatus} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); friends.reload(); }} />}
+      {calFor && <FriendCalendarModal friend={calFor} onClose={() => setCalFor(null)} />}
+      {showEdit && <FriendsProfileEdit calShare={calShare} profile={me} userId={userId} showStatus={friends.showStatus} onShowStatus={friends.setShowStatus} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); friends.reload(); }} />}
     </div>
   );
 }
@@ -4017,6 +4028,236 @@ function CallOverlay({ calls, friends }) {
   );
 }
 const media_remote = (calls) => calls.media.remote;
+
+// ─── FRIEND CALENDAR SHARING (read-only copy) ─────────────────────────────────
+// Needs supabase/stage5_calendar.sql. While sharing is ON, a copy of your trades is kept in
+// the database for your accepted friends to look at. They cannot change it. OFF deletes it.
+const CAL_MAX_BYTES = 4500000;
+function buildCalendarSnapshot(state) {
+  const cutoff = new Date(); cutoff.setMonth(cutoff.getMonth() - 24);
+  const cut = cutoff.toISOString().slice(0, 10);
+  const pick = (t) => ({
+    id: t.id, symbol: t.symbol, direction: t.direction, date: t.date, entry: t.entry, exit: t.exit, size: t.size,
+    pnl: t.pnl, fees: t.fees, pips: t.pips, outcome: t.outcome, setup: t.setup, session: t.session, mood: t.mood,
+    postEmotion: t.postEmotion, notes: t.notes, noteIdea: t.noteIdea, noteEmotion: t.noteEmotion, noteResult: t.noteResult,
+    account: t.account,
+    screenshots: (t.screenshots || []).filter(x => x && typeof x.url === "string" && !x.url.startsWith("data:")).map(x => ({ id: x.id, url: x.url, linkUrl: x.linkUrl, timeframe: x.timeframe })),
+  });
+  let trades = (state.trades || []).filter(t => t && t.date && t.date.slice(0, 10) >= cut).map(pick)
+    .sort((x, y) => String(y.date).localeCompare(String(x.date)));
+  const dayNotes = {};
+  Object.entries(state.journalNotes || {}).forEach(([d, v]) => { if (d >= cut && v && v.calendarNote) dayNotes[d] = v.calendarNote; });
+  const accounts = (state.accounts || []).map(a => ({ id: a.id, name: a.name }));
+  const make = () => ({ v: 1, accounts, trades, dayNotes });
+  let json = JSON.stringify(make());
+  while (json.length > CAL_MAX_BYTES && trades.length > 10) { trades = trades.slice(0, Math.floor(trades.length * 0.85)); json = JSON.stringify(make()); }
+  return { data: make(), json };
+}
+
+function useCalendarShare(userId, enabled, state) {
+  const [shared, setShared] = useState(false);
+  const [ready, setReady] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [err, setErr] = useState("");
+  const [lastSync, setLastSync] = useState(null);
+  const lastJson = useRef("");
+  const stateRef = useRef(state); stateRef.current = state;
+
+  useEffect(() => { setShared(false); setLoaded(false); setErr(""); setLastSync(null); lastJson.current = ""; }, [userId, enabled]);
+  useEffect(() => {
+    if (!enabled || !userId) return;
+    let dead = false;
+    supabase.from("friend_calendars").select("owner, updated_at").eq("owner", userId).maybeSingle().then(r => {
+      if (dead) return;
+      if (r.error) { if (isMissingErr(r.error)) setReady(false); setLoaded(true); return; }
+      setReady(true); setShared(!!r.data); if (r.data) setLastSync(r.data.updated_at); setLoaded(true);
+    });
+    return () => { dead = true; };
+  }, [enabled, userId]);
+
+  const push = useCallback(async () => {
+    const st = stateRef.current;
+    if (!userId || !(st.trades || []).length) return { ok: true };
+    const { data, json } = buildCalendarSnapshot(st);
+    if (json === lastJson.current) return { ok: true };
+    const now = new Date().toISOString();
+    const { error } = await supabase.from("friend_calendars").upsert({ owner: userId, data, updated_at: now }, { onConflict: "owner" });
+    if (error) { setErr(error.message); return { ok: false, error: error.message }; }
+    lastJson.current = json; setErr(""); setLastSync(now);
+    return { ok: true };
+  }, [userId]);
+
+  // Keep the copy fresh a few seconds after anything changes
+  useEffect(() => {
+    if (!enabled || !shared) return;
+    const t = setTimeout(push, 5000);
+    return () => clearTimeout(t);
+  }, [enabled, shared, state.trades, state.journalNotes, state.accounts, push]);
+
+  const setSharing = useCallback(async (on) => {
+    if (on) {
+      if (!(stateRef.current.trades || []).length) return { ok: false, error: "Add at least one trade first." };
+      lastJson.current = "";
+      const r = await push();
+      if (!r.ok) return { ok: false, error: /schema cache|does not exist/i.test(r.error) ? "Calendar sharing needs a one-time setup (stage5_calendar.sql)." : r.error };
+      setShared(true); return { ok: true };
+    }
+    const { error } = await supabase.from("friend_calendars").delete().eq("owner", userId);
+    if (error) return { ok: false, error: error.message };
+    lastJson.current = ""; setShared(false); setLastSync(null); return { ok: true };
+  }, [push, userId]);
+
+  return { shared, ready, loaded, err, lastSync, setSharing };
+}
+
+function FriendCalendarModal({ friend, onClose }) {
+  const fid = friend.p.user_id;
+  const name = friend.p.display_name || friend.p.username;
+  const [snap, setSnap] = useState(undefined); // undefined loading, null not shared
+  const [updatedAt, setUpdatedAt] = useState(null);
+  const [error, setError] = useState("");
+  const [cur, setCur] = useState(new Date());
+  const [acct, setAcct] = useState("all");
+  const [day, setDay] = useState(null);
+  const [trade, setTrade] = useState(null);
+
+  const load = useCallback(async () => {
+    const r = await supabase.from("friend_calendars").select("data, updated_at").eq("owner", fid).maybeSingle();
+    if (r.error) { setError(isMissingErr(r.error) ? "Calendar sharing needs a one-time setup (stage5_calendar.sql)." : r.error.message); setSnap(null); return; }
+    setError(""); setSnap(r.data ? r.data.data : null); setUpdatedAt(r.data ? r.data.updated_at : null);
+  }, [fid]);
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 60000);
+    const onVis = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
+  }, [load]);
+  useEffect(() => {
+    const k = (e) => { if (e.key === "Escape") { if (trade) setTrade(null); else if (day) setDay(null); else onClose(); } };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [trade, day, onClose]);
+
+  const year = cur.getFullYear(), month = cur.getMonth();
+  const toKey = (y, m, d) => `${y}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const all = (snap?.trades || []).filter(t => acct === "all" || t.account === acct);
+  const byDay = {};
+  all.forEach(t => { const k = String(t.date).slice(0, 10); (byDay[k] = byDay[k] || []).push(t); });
+  const first = new Date(year, month, 1), dim = new Date(year, month + 1, 0).getDate(), lead = first.getDay();
+  const total = Math.ceil((lead + dim) / 7) * 7;
+  const cells = [];
+  for (let i = 0; i < total; i++) { const d = i - lead + 1; cells.push(d >= 1 && d <= dim ? d : null); }
+  const monthTrades = all.filter(t => { const dd = new Date(t.date); return dd.getMonth() === month && dd.getFullYear() === year; });
+  const ms = calcStats(monthTrades);
+  const netOf = (t) => t.pnl - (parseFloat(t.fees) || 0);
+  const tradingDays = new Set(monthTrades.map(t => String(t.date).slice(0, 10))).size;
+  const dayTrades = day ? (byDay[day] || []) : [];
+  const nav = (n) => ({ background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 8, color: C.text, width: 32, height: 32, cursor: "pointer", fontSize: 16 });
+
+  return createPortal(
+    <div style={{ position: "fixed", inset: 0, zIndex: 320, background: C.bg, display: "flex", flexDirection: "column" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderBottom: `1px solid ${C.border}`, background: C.surface }}>
+        <button onClick={onClose} style={{ background: "none", border: "none", color: C.text, fontSize: 22, cursor: "pointer", padding: 0 }} aria-label="Back">←</button>
+        <FriendAvatar p={friend.p} size={36} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontWeight: 800, fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{name}'s calendar</div>
+          <div style={{ fontSize: 11.5, color: C.textDim }}>👁 View only{updatedAt ? ` · updated ${dayLabel(updatedAt).toLowerCase()} ${fmtClock(updatedAt)}` : ""}</div>
+        </div>
+        <Btn small variant="ghost" onClick={load}>Refresh</Btn>
+      </div>
+      <div style={{ flex: 1, overflowY: "auto", padding: 16 }}>
+        <div style={{ maxWidth: 900, margin: "0 auto" }}>
+          {snap === undefined && <div style={{ color: C.textDim, padding: 30, textAlign: "center" }}>Loading…</div>}
+          {snap === null && (
+            <Card><div style={{ textAlign: "center", padding: 20 }}>
+              <div style={{ fontSize: 34, marginBottom: 8 }}>📅</div>
+              <div style={{ fontWeight: 800, marginBottom: 6 }}>{error ? "Can't open this calendar" : `${name} hasn't shared a calendar`}</div>
+              <div style={{ color: C.textMuted, fontSize: 13, lineHeight: 1.6 }}>{error || "They can turn on sharing in Friends → their profile picture → Edit profile."}</div>
+            </div></Card>
+          )}
+          {snap && <>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
+              <button onClick={() => setCur(new Date(year, month - 1, 1))} style={nav()}>‹</button>
+              <div style={{ fontSize: 17, fontWeight: 800 }}>{cur.toLocaleDateString("en-US", { month: "long", year: "numeric" })}</div>
+              <button onClick={() => setCur(new Date(year, month + 1, 1))} style={nav()}>›</button>
+              <button onClick={() => setCur(new Date())} style={{ ...nav(), width: "auto", padding: "0 12px", fontSize: 12, color: C.textMuted }}>Today</button>
+              <div style={{ flex: 1 }} />
+              {(snap.accounts || []).length > 1 && (
+                <select value={acct} onChange={e => setAcct(e.target.value)} style={{ background: C.surfaceHigh, color: C.text, border: `1px solid ${C.border}`, borderRadius: 8, padding: "6px 10px", fontSize: 12.5 }}>
+                  <option value="all">All accounts</option>
+                  {snap.accounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              )}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: 10, marginBottom: 14 }}>
+              {[["Net P&L", fmt$(ms.netPnl), ms.netPnl >= 0 ? C.accent : C.red], ["Trades", monthTrades.length, C.text], ["Trading days", tradingDays, C.text], ["Win rate", `${ms.winRate.toFixed(0)}%`, C.text]].map(([k, v, col]) => (
+                <div key={k} style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 10, padding: "10px 12px" }}>
+                  <div style={{ fontSize: 10, color: C.textDim, textTransform: "uppercase", letterSpacing: 1, marginBottom: 3 }}>{k}</div>
+                  <div className="mono" style={{ fontSize: 16, fontWeight: 800, color: col }}>{v}</div>
+                </div>
+              ))}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 5, marginBottom: 5 }}>
+              {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(d => <div key={d} style={{ textAlign: "center", fontSize: 11, color: C.textMuted, fontWeight: 700, padding: "7px 0", background: C.surfaceHigh, borderRadius: 8 }}>{d}</div>)}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 5 }}>
+              {cells.map((d, i) => {
+                if (!d) return <div key={i} />;
+                const k = toKey(year, month, d), dt = byDay[k] || [];
+                const pnl = dt.reduce((a, t) => a + netOf(t), 0), has = dt.length > 0;
+                const isToday = new Date().toDateString() === new Date(year, month, d).toDateString();
+                return (
+                  <div key={i} onClick={() => setDay(k)} style={{
+                    minHeight: 70, borderRadius: 10, padding: "6px 8px", cursor: "pointer", boxSizing: "border-box", position: "relative",
+                    background: !has ? C.surfaceHigh : pnl >= 0 ? `${C.accent}1c` : `${C.red}1c`,
+                    border: isToday ? "2px solid #8b5cf6" : `1px solid ${!has ? C.border : pnl >= 0 ? C.accent + "70" : C.red + "70"}`,
+                    display: "flex", flexDirection: "column", justifyContent: "space-between",
+                  }}>
+                    <div style={{ fontSize: 11, color: C.textDim, fontWeight: 600, textAlign: "right" }}>{d}</div>
+                    {snap.dayNotes && snap.dayNotes[k] && <span style={{ position: "absolute", top: 4, left: 6, fontSize: 10 }}>📝</span>}
+                    {has && <div>
+                      <div className="mono" style={{ fontSize: 12.5, fontWeight: 800, color: pnl >= 0 ? C.accent : C.red }}>{pnl >= 0 ? "+" : "-"}${Math.abs(pnl).toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
+                      <div style={{ fontSize: 10, color: C.textMuted }}>{dt.length} trade{dt.length !== 1 ? "s" : ""}</div>
+                    </div>}
+                  </div>
+                );
+              })}
+            </div>
+          </>}
+        </div>
+      </div>
+
+      {day && !trade && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 330, background: "#000b", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={e => e.target === e.currentTarget && setDay(null)}>
+          <div style={{ background: C.modalBg, border: `1px solid ${C.border}`, borderRadius: 16, width: "100%", maxWidth: 480, maxHeight: "86vh", overflowY: "auto", padding: 18 }}>
+            <div style={{ display: "flex", alignItems: "center", marginBottom: 12 }}>
+              <div style={{ flex: 1, fontWeight: 800, fontSize: 16 }}>{fmtDate(day + "T12:00:00")}</div>
+              <button onClick={() => setDay(null)} style={{ background: "none", border: "none", color: C.textMuted, fontSize: 22, cursor: "pointer" }}>×</button>
+            </div>
+            {snap?.dayNotes?.[day] && <div style={{ padding: 12, background: C.surfaceHigh, borderRadius: 10, fontSize: 13.5, color: C.textMuted, lineHeight: 1.6, whiteSpace: "pre-wrap", marginBottom: 12 }}>📝 {snap.dayNotes[day]}</div>}
+            {dayTrades.length === 0 && <div style={{ color: C.textDim, fontSize: 13.5, padding: "10px 0" }}>No trades on this day.</div>}
+            {dayTrades.map((t, i) => (
+              <div key={t.id || i} onClick={() => setTrade(t)} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", marginBottom: 6, background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 10, cursor: "pointer" }}>
+                <Badge color={t.direction === "Long" ? C.accent : C.red}>{t.direction}</Badge>
+                <div style={{ flex: 1, fontWeight: 700, fontSize: 14 }}>{t.symbol}{(t.screenshots || []).length > 0 && <span style={{ marginLeft: 8, fontSize: 11, color: C.textDim }}>🖼 {t.screenshots.length}</span>}</div>
+                <div className="mono" style={{ fontWeight: 800, color: outcomeColor(t.outcome, netOf(t)) }}>{fmt$(netOf(t))}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {trade && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 340, background: C.bg, overflowY: "auto" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderBottom: `1px solid ${C.border}`, background: C.surface, position: "sticky", top: 0, zIndex: 1 }}>
+            <button onClick={() => setTrade(null)} style={{ background: "none", border: "none", color: C.text, fontSize: 22, cursor: "pointer", padding: 0 }} aria-label="Back">←</button>
+            <div style={{ fontWeight: 800 }}>{name}'s trade · 👁 View only</div>
+          </div>
+          <div style={{ maxWidth: 680, margin: "0 auto", padding: 20 }}><SharedTradeBody trade={trade} /></div>
+        </div>
+      )}
+    </div>, document.body);
+}
 
 // ─── SIDEBAR ──────────────────────────────────────────────────────────────────
 const NAV = [
@@ -6192,22 +6433,14 @@ function CopyToAccountMenu({ trade, state, dispatch, iconOnly }) {
 }
 
 // ─── PUBLIC TRADE VIEW (when URL has #share=...) ─────────────────────────────
-function PublicTradeView({ id }) {
+// One trade, read-only (used by shared-trade links and by friends' calendars)
+function SharedTradeBody({ trade }) {
   const [lightboxIndex, setLightboxIndex] = useState(null);
-  const [trade, setTrade] = useState(undefined); // undefined = loading, null = not found
-  useEffect(() => { fetchSharedTrade(id).then(setTrade); }, [id]);
-  if (trade === undefined) return <SpadeLoader label="Loading shared trade…" />;
-  if (!trade) return <div style={{ minHeight: "100vh", background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", color: C.red }}>Invalid or expired trade link.</div>;
   const shotUrls = (trade.screenshots || []).map(s => s.url);
   const shotLabels = (trade.screenshots || []).map(s => s.timeframe);
   return (
-    <div style={{ minHeight: "100vh", background: C.bg, padding: 28, maxWidth: 680, margin: "0 auto" }}>
+    <>
       {lightboxIndex !== null && <ImageLightbox images={shotUrls} labels={shotLabels} index={lightboxIndex} onClose={() => setLightboxIndex(null)} onNavigate={setLightboxIndex} />}
-      <div style={{ textAlign: "center", marginBottom: 28 }}>
-        <img src={C.logoUrl} alt="" style={{ width: 44, height: 44, borderRadius: 12, marginBottom: 8, objectFit: "cover" }} />
-        <div style={{ fontSize: 22, fontWeight: 800, color: C.accent, fontFamily: "'Inter', sans-serif" }}>DR. JOURNAL</div>
-        <div style={{ fontSize: 11, color: C.textMuted, letterSpacing: 3, textTransform: "uppercase" }}>Shared Trade</div>
-      </div>
       <Card style={{ marginBottom: 16 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 18 }}>
           <div style={{ fontSize: 28, fontWeight: 800 }}>{trade.symbol}</div>
@@ -6245,6 +6478,23 @@ function PublicTradeView({ id }) {
           </div>
         </Card>
       )}
+    </>
+  );
+}
+
+function PublicTradeView({ id }) {
+  const [trade, setTrade] = useState(undefined); // undefined = loading, null = not found
+  useEffect(() => { fetchSharedTrade(id).then(setTrade); }, [id]);
+  if (trade === undefined) return <SpadeLoader label="Loading shared trade…" />;
+  if (!trade) return <div style={{ minHeight: "100vh", background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", color: C.red }}>Invalid or expired trade link.</div>;
+  return (
+    <div style={{ minHeight: "100vh", background: C.bg, padding: 28, maxWidth: 680, margin: "0 auto" }}>
+      <div style={{ textAlign: "center", marginBottom: 28 }}>
+        <img src={C.logoUrl} alt="" style={{ width: 44, height: 44, borderRadius: 12, marginBottom: 8, objectFit: "cover" }} />
+        <div style={{ fontSize: 22, fontWeight: 800, color: C.accent, fontFamily: "'Inter', sans-serif" }}>DR. JOURNAL</div>
+        <div style={{ fontSize: 11, color: C.textMuted, letterSpacing: 3, textTransform: "uppercase" }}>Shared Trade</div>
+      </div>
+      <SharedTradeBody trade={trade} />
       <div style={{ textAlign: "center", marginTop: 24, fontSize: 12, color: C.textDim }}>Shared via DR. JOURNAL Trading Journal</div>
     </div>
   );
@@ -13347,6 +13597,7 @@ export default function App() {
   const [loadError, setLoadError] = useState(null);
   const [retryTick, setRetryTick] = useState(0);
   const friends = useFriends(state.currentUser?.id, !!state.currentUser && !state.isDemo && cloudLoaded);
+  const calShare = useCalendarShare(state.currentUser?.id, !!state.currentUser && !state.isDemo && cloudLoaded, state);
   const calls = useCalls(state.currentUser?.id, !!state.currentUser && !state.isDemo && cloudLoaded, friends);
   // True only when the cloud genuinely returned "no row for this user" (even
   // after loadCloudStateWithRetry's built-in retry) AND there's no local
@@ -13661,7 +13912,7 @@ export default function App() {
     emotions: gatedPage("emotions", <EmotionsScore state={state} dispatch={dispatch} setPage={setPage} />, "Edge Score is a Journal Plus feature", "Track your Behavioral Edge Score, emotional patterns, and coaching insights."),
     finances: gatedPage("finances", <Finances state={state} dispatch={dispatch} />, "Prop Firm Tracker is a Journal Plus feature", "Track evaluation costs, payouts, ROI, and breached accounts across every prop firm."),
     livecapital: gatedPage("livecapital", <LiveCapital state={state} dispatch={dispatch} setPage={setPage} />, "Live Capital is a Journal Plus feature", "Track live account drawdown, risk buffer, growth pacing, and capital rules."),
-    friends: <FriendsPage state={state} friends={friends} calls={calls} />,
+    friends: <FriendsPage state={state} friends={friends} calls={calls} calShare={calShare} />,
     settings: <Settings state={state} dispatch={dispatch} />,
   };
 
