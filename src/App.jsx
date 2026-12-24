@@ -2874,13 +2874,33 @@ function useIsNarrow(px = 760) {
   return n;
 }
 
+const MISSING_RE = /PGRST205|42P01|schema cache|does not exist/i;
+const isMissingErr = (e) => MISSING_RE.test(`${e?.code || ""} ${e?.message || ""}`);
+const IDLE_AWAY_MS = 5 * 60 * 1000;
+
 function useFriends(userId, enabled) {
   const [d, setD] = useState({ loading: true, setupMissing: false, error: "", profile: null, rows: [], people: {} });
+  const [msgs, setMsgs] = useState([]);
+  const [chatReady, setChatReady] = useState(true);
+  const [showStatus, setShowStatusState] = useState(true);
+  const [statusMap, setStatusMap] = useState({});
+  const [presence, setPresence] = useState({});
   const timer = useRef(null);
+  const msgsRef = useRef([]);
+  const showRef = useRef(true);
+  msgsRef.current = msgs;
+  showRef.current = showStatus;
+
+  // Forget everything when the signed-in person changes (so one account never sees another's chat).
+  useEffect(() => {
+    setD({ loading: true, setupMissing: false, error: "", profile: null, rows: [], people: {} });
+    setMsgs([]); setChatReady(true); setShowStatusState(true); setStatusMap({}); setPresence({});
+  }, [userId, enabled]);
+
   const load = useCallback(async () => {
     if (!userId) return;
     const fail = (e) => {
-      const missing = /PGRST205|42P01|schema cache|does not exist/i.test(`${e.code || ""} ${e.message || ""}`);
+      const missing = isMissingErr(e);
       setD(p => ({ ...p, loading: false, setupMissing: missing, error: missing ? "" : (e.message || "Could not load friends") }));
     };
     const pr = await supabase.from("profiles").select("*").eq("user_id", userId).maybeSingle();
@@ -2898,6 +2918,16 @@ function useFriends(userId, enabled) {
   }, [userId]);
   const loadSoon = useCallback(() => { clearTimeout(timer.current); timer.current = setTimeout(load, 250); }, [load]);
 
+  const loadMsgs = useCallback(async () => {
+    if (!userId) return;
+    const r = await supabase.from("messages").select("*").order("created_at", { ascending: false }).limit(1000);
+    if (r.error) { if (isMissingErr(r.error)) setChatReady(false); return; }
+    setChatReady(true);
+    const now = Date.now();
+    setMsgs((r.data || []).filter(m => new Date(m.expires_at).getTime() > now).reverse());
+  }, [userId]);
+
+  // Friends list + friend-request changes
   useEffect(() => {
     if (!enabled || !userId) return;
     load();
@@ -2909,9 +2939,265 @@ function useFriends(userId, enabled) {
     return () => { clearTimeout(timer.current); document.removeEventListener("visibilitychange", onVis); supabase.removeChannel(ch); };
   }, [enabled, userId, load, loadSoon]);
 
+  // Messages: live updates, and the 12-hour clean-up
+  useEffect(() => {
+    if (!enabled || !userId) return;
+    loadMsgs();
+    const ch = supabase.channel(`chat-${userId}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "messages" }, (p) => {
+        if (p.eventType === "DELETE") { const id = p.old?.id; if (id) setMsgs(m => m.filter(x => x.id !== id)); return; }
+        const row = p.new; if (!row?.id) return;
+        setMsgs(m => {
+          const i = m.findIndex(x => x.id === row.id);
+          if (i >= 0) { const c = m.slice(); c[i] = row; return c; }
+          return [...m, row].sort((x, y) => new Date(x.created_at) - new Date(y.created_at));
+        });
+      })
+      .subscribe((st) => { if (st === "SUBSCRIBED") loadMsgs(); });
+    const onVis = () => { if (document.visibilityState === "visible") loadMsgs(); };
+    document.addEventListener("visibilitychange", onVis);
+    const drop = setInterval(() => {
+      const now = Date.now();
+      setMsgs(m => { const f = m.filter(x => new Date(x.expires_at).getTime() > now); return f.length === m.length ? m : f; });
+    }, 15000);
+    const purge = () => { supabase.rpc("purge_expired_messages").then(() => {}, () => {}); };
+    purge();
+    const purgeTimer = setInterval(purge, 10 * 60 * 1000);
+    return () => { document.removeEventListener("visibilitychange", onVis); clearInterval(drop); clearInterval(purgeTimer); supabase.removeChannel(ch); };
+  }, [enabled, userId, loadMsgs]);
+
+  const friendIds = useMemo(
+    () => d.rows.filter(r => r.status === "accepted").map(r => (r.from_user === userId ? r.to_user : r.from_user)),
+    [d.rows, userId]
+  );
+  const friendKey = friendIds.slice().sort().join(",");
+
+  // Last seen (saved in the database) + my own on/off switch
+  const loadStatus = useCallback(async () => {
+    if (!userId) return;
+    const me = await supabase.from("user_status").select("*").eq("user_id", userId).maybeSingle();
+    if (me.error) return;
+    if (me.data) setShowStatusState(me.data.show_status !== false);
+    const ids = friendKey ? friendKey.split(",") : [];
+    if (!ids.length) { setStatusMap({}); return; }
+    const r = await supabase.from("user_status").select("*").in("user_id", ids);
+    if (r.error) return;
+    const m = {}; (r.data || []).forEach(x => { m[x.user_id] = x; });
+    setStatusMap(m);
+  }, [userId, friendKey]);
+
+  useEffect(() => {
+    if (!enabled || !userId) return;
+    loadStatus();
+    const t = setInterval(loadStatus, 2 * 60 * 1000);
+    return () => clearInterval(t);
+  }, [enabled, userId, loadStatus]);
+
+  // Online / away: Realtime Presence. Only while "show my status" is on (it works both ways).
+  useEffect(() => {
+    if (!enabled || !userId || !showStatus) return;
+    let alive = true;
+    let lastActive = Date.now();
+    const bump = () => { lastActive = Date.now(); };
+    const evs = ["pointerdown", "keydown", "touchstart", "scroll"];
+    evs.forEach(e => window.addEventListener(e, bump, { passive: true }));
+    const stateNow = () => (document.visibilityState === "visible" && Date.now() - lastActive < IDLE_AWAY_MS ? "online" : "away");
+    let last = "";
+    let joined = false;
+    const mine = supabase.channel(`presence-${userId}`, { config: { presence: { key: userId } } });
+    const push = () => { if (!joined) return; const st = stateNow(); if (st !== last) { last = st; mine.track({ state: st }); } };
+    mine.subscribe((st) => { if (st === "SUBSCRIBED") { joined = true; last = ""; push(); } });
+
+    const beat = () => { supabase.from("user_status").upsert({ user_id: userId, last_seen_at: new Date().toISOString() }).then(() => {}, () => {}); };
+    beat();
+    const hb = setInterval(() => { push(); if (document.visibilityState === "visible") beat(); }, 30 * 1000);
+    const onVis = () => { push(); beat(); };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", beat);
+
+    const chans = [];
+    const wasOn = {};
+    friendKey.split(",").filter(Boolean).slice(0, 60).forEach(fid => {
+      const ch = supabase.channel(`presence-${fid}`);
+      ch.on("presence", { event: "sync" }, () => {
+        if (!alive) return;
+        const metas = Object.values(ch.presenceState()).flat();
+        const st = !metas.length ? null : (metas.some(m => m.state === "online") ? "online" : "away");
+        setPresence(p => (p[fid] === st ? p : { ...p, [fid]: st }));
+        if (!st && wasOn[fid]) setTimeout(loadStatus, 1500);
+        wasOn[fid] = !!st;
+      }).subscribe();
+      chans.push(ch);
+    });
+    return () => {
+      alive = false;
+      evs.forEach(e => window.removeEventListener(e, bump));
+      clearInterval(hb);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pagehide", beat);
+      supabase.removeChannel(mine);
+      chans.forEach(c => supabase.removeChannel(c));
+      setPresence({});
+    };
+  }, [enabled, userId, showStatus, friendKey, loadStatus]);
+
+  const setShowStatus = useCallback(async (v) => {
+    setShowStatusState(v);
+    const { error } = await supabase.from("user_status").upsert({ user_id: userId, show_status: v, last_seen_at: v ? new Date().toISOString() : null });
+    if (error) { setShowStatusState(!v); return { ok: false, error: error.message }; }
+    return { ok: true };
+  }, [userId]);
+
+  const statusOf = useCallback((id) => {
+    if (!showStatus) return null;
+    if (presence[id]) return { state: presence[id] };
+    const s = statusMap[id];
+    if (s && s.show_status !== false && s.last_seen_at) return { state: "offline", lastSeen: s.last_seen_at };
+    return null;
+  }, [showStatus, presence, statusMap]);
+
+  const sendMessage = useCallback(async (toId, body) => {
+    const text = (body || "").trim();
+    if (!text) return { ok: false, error: "Type a message first" };
+    const { data, error } = await supabase.from("messages").insert({ receiver: toId, body: text }).select().single();
+    if (error) return { ok: false, error: error.message };
+    setMsgs(m => (m.some(x => x.id === data.id) ? m : [...m, data]));
+    return { ok: true };
+  }, []);
+
+  const markRead = useCallback(async (friendId) => {
+    const has = msgsRef.current.some(m => m.sender === friendId && m.receiver === userId && !m.read_at);
+    if (!has) return;
+    const now = new Date().toISOString();
+    setMsgs(m => m.map(x => (x.sender === friendId && x.receiver === userId && !x.read_at ? { ...x, read_at: now } : x)));
+    await supabase.rpc("mark_chat_read", { p_friend: friendId });
+  }, [userId]);
+
+  const unreadBy = useMemo(() => {
+    const o = {};
+    msgs.forEach(m => { if (m.receiver === userId && !m.read_at) o[m.sender] = (o[m.sender] || 0) + 1; });
+    return o;
+  }, [msgs, userId]);
+  const unreadTotal = Object.values(unreadBy).reduce((a, b) => a + b, 0);
+
   const incoming = d.rows.filter(r => r.to_user === userId && r.status === "pending");
   const unseenAccepts = d.rows.filter(r => r.from_user === userId && r.status === "accepted" && !r.seen_by_sender);
-  return { ...d, reload: load, incoming, unseenAccepts, badge: incoming.length + unseenAccepts.length };
+  return {
+    ...d, reload: load, incoming, unseenAccepts,
+    msgs, chatReady, sendMessage, markRead, unreadBy, unreadTotal,
+    showStatus, setShowStatus, statusOf,
+    badge: incoming.length + unseenAccepts.length + unreadTotal,
+  };
+}
+
+// Avatar with a small status dot: green = online, yellow = away, none = offline/hidden.
+function PresenceAvatar({ p, size = 40, state }) {
+  const dot = state === "online" ? C.accent2 : state === "away" ? C.yellow : null;
+  return (
+    <div style={{ position: "relative", width: size, height: size, flexShrink: 0 }}>
+      <FriendAvatar p={p} size={size} />
+      {dot && <span style={{ position: "absolute", right: -1, bottom: -1, width: Math.max(10, size * 0.28), height: Math.max(10, size * 0.28), borderRadius: "50%", background: dot, border: `2px solid ${C.surface}` }} />}
+    </div>
+  );
+}
+
+const fmtClock = (t) => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+function dayLabel(t) {
+  const d0 = new Date(t), n = new Date();
+  const start = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((start(n) - start(d0)) / 86400000);
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  return d0.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+function statusLine(st) {
+  if (!st) return "";
+  if (st.state === "online") return "online";
+  if (st.state === "away") return "away";
+  const l = dayLabel(st.lastSeen);
+  return `last seen ${l === "Today" ? "today" : l === "Yesterday" ? "yesterday" : "on " + l} at ${fmtClock(st.lastSeen)}`;
+}
+
+function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
+  const fid = friend.p.user_id;
+  const list = useMemo(() => friends.msgs.filter(m => (m.sender === fid && m.receiver === userId) || (m.sender === userId && m.receiver === fid)), [friends.msgs, fid, userId]);
+  const unread = friends.unreadBy[fid] || 0;
+  const st = friends.statusOf(fid);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const endRef = useRef(null);
+
+  useEffect(() => { setText(""); setErr(""); }, [fid]);
+  useEffect(() => { endRef.current && endRef.current.scrollIntoView({ block: "end" }); }, [list.length, fid]);
+  useEffect(() => {
+    if (!unread) return;
+    if (document.visibilityState === "visible") friends.markRead(fid);
+    const onVis = () => { if (document.visibilityState === "visible") friends.markRead(fid); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [unread, fid]);
+
+  const send = async () => {
+    if (busy || !text.trim() || !friends.chatReady) return;
+    setBusy(true); setErr("");
+    const r = await friends.sendMessage(fid, text);
+    if (r.ok) setText(""); else setErr(r.error || "Could not send");
+    setBusy(false);
+  };
+
+  let lastDay = "";
+  return (
+    <>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderBottom: `1px solid ${C.border}`, background: C.surface }}>
+        {narrow && <button onClick={onBack} style={{ background: "none", border: "none", color: C.text, fontSize: 22, cursor: "pointer", padding: 0 }}>←</button>}
+        <PresenceAvatar p={friend.p} size={40} state={st?.state} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontWeight: 800, fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{friend.p.display_name || friend.p.username}</div>
+          <div style={{ fontSize: 12, color: st?.state === "online" ? C.accent2 : C.textDim }}>{statusLine(st) || `@${friend.p.username}`}</div>
+        </div>
+        <Btn small variant="ghost" onClick={onRemove} style={{ padding: "6px 12px" }}>Remove</Btn>
+      </div>
+      <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px", minHeight: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+        <div style={{ alignSelf: "center", fontSize: 11.5, color: C.textDim, background: C.surfaceHigh, borderRadius: 8, padding: "6px 12px", margin: "4px 0 10px", textAlign: "center" }}>
+          🕒 Messages disappear 12 hours after they're sent.
+        </div>
+        {!friends.chatReady && (
+          <div style={{ alignSelf: "center", fontSize: 12.5, color: C.yellow, textAlign: "center", padding: 10, lineHeight: 1.6 }}>
+            Chat needs a one-time setup. The journal admin must run <b>supabase/stage2_chat.sql</b> in the Supabase SQL Editor, then reload.
+          </div>
+        )}
+        {list.map(m => {
+          const mine = m.sender === userId;
+          const dl = dayLabel(m.created_at);
+          const sep = dl !== lastDay; lastDay = dl;
+          return (
+            <React.Fragment key={m.id}>
+              {sep && <div style={{ alignSelf: "center", fontSize: 11, color: C.textDim, margin: "10px 0 4px", fontWeight: 700 }}>{dl}</div>}
+              <div style={{ alignSelf: mine ? "flex-end" : "flex-start", maxWidth: "78%", background: mine ? C.accentDim : C.surfaceHigh, border: `1px solid ${mine ? C.accent + "55" : C.border}`, borderRadius: 12, padding: "7px 11px", fontSize: 14, lineHeight: 1.45, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                {m.body}
+                <div style={{ fontSize: 10.5, color: C.textDim, textAlign: "right", marginTop: 2 }}>
+                  {fmtClock(m.created_at)}{mine && <span style={{ marginLeft: 5, color: m.read_at ? C.accent2 : C.textDim }}>{m.read_at ? "✓✓" : "✓"}</span>}
+                </div>
+              </div>
+            </React.Fragment>
+          );
+        })}
+        {list.length === 0 && friends.chatReady && <div style={{ margin: "auto", color: C.textDim, fontSize: 13.5, textAlign: "center" }}>No messages yet. Say hi 👋</div>}
+        <div ref={endRef} />
+      </div>
+      {err && <div style={{ color: C.red, fontSize: 12.5, padding: "6px 16px 0" }}>{err}</div>}
+      <div style={{ display: "flex", gap: 8, padding: "10px 12px", borderTop: `1px solid ${C.border}`, background: C.surface, alignItems: "flex-end" }}>
+        <textarea
+          value={text} disabled={!friends.chatReady} rows={1} maxLength={2000} placeholder={friends.chatReady ? "Type a message" : "Chat is not set up yet"}
+          onChange={e => setText(e.target.value)}
+          onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !narrow) { e.preventDefault(); send(); } }}
+          style={{ flex: 1, resize: "none", maxHeight: 120, minHeight: 40, background: C.surfaceHigh, color: C.text, border: `1px solid ${C.border}`, borderRadius: 12, padding: "10px 12px", fontSize: 14, fontFamily: "inherit", outline: "none", boxSizing: "border-box" }}
+        />
+        <Btn onClick={send} disabled={busy || !text.trim() || !friends.chatReady} style={{ height: 40 }}>Send</Btn>
+      </div>
+    </>
+  );
 }
 
 function FriendAvatar({ p, size = 40 }) {
@@ -3037,8 +3323,9 @@ function FriendsSetup({ state, userId, onDone }) {
   );
 }
 
-function FriendsProfileEdit({ profile, userId, onClose, onSaved }) {
+function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, onClose, onSaved }) {
   const [name, setName] = useState(profile.display_name || "");
+  const [show, setShow] = useState(showStatus !== false);
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState("");
   const [busy, setBusy] = useState(false);
@@ -3050,6 +3337,7 @@ function FriendsProfileEdit({ profile, userId, onClose, onSaved }) {
       if (file) patch.avatar_url = await uploadAvatar(userId, file);
       const { error } = await supabase.from("profiles").update(patch).eq("user_id", userId);
       if (error) throw error;
+      if (onShowStatus && show !== (showStatus !== false)) { const r = await onShowStatus(show); if (r && !r.ok) throw new Error(r.error || "Could not save status setting"); }
       onSaved();
     } catch (e) { setErr(e.message || "Could not save"); }
     setBusy(false);
@@ -3059,6 +3347,10 @@ function FriendsProfileEdit({ profile, userId, onClose, onSaved }) {
       <div style={{ marginBottom: 16 }}><AvatarPicker preview={preview} p={profile} onPick={f => { setFile(f); setPreview(URL.createObjectURL(f)); }} /></div>
       <Inp label="Display name" value={name} onChange={setName} />
       <div style={{ fontSize: 12, color: C.textDim, margin: "10px 0 0" }}>Username: @{profile.username} (can't be changed)</div>
+      <label style={{ display: "flex", gap: 10, alignItems: "flex-start", marginTop: 14, fontSize: 13, color: C.textMuted, lineHeight: 1.5, cursor: "pointer" }}>
+        <input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)} style={{ marginTop: 3 }} />
+        <span>Show my online status and last seen to my friends. If this is off, you won't see theirs either.</span>
+      </label>
       {err && <div style={{ color: C.red, fontSize: 13, marginTop: 10 }}>{err}</div>}
       <Btn onClick={save} disabled={busy} style={{ width: "100%", justifyContent: "center", marginTop: 16 }}>{busy ? "Saving…" : "Save"}</Btn>
     </FriendsModalShell>
@@ -3142,7 +3434,7 @@ function FriendsPage({ state, friends }) {
 
   const Wrap = ({ children }) => <div style={{ height: "100%", overflowY: "auto", padding: 20 }}><div style={{ maxWidth: 560, margin: "0 auto" }}>{children}</div></div>;
   if (state.isDemo) return <Wrap><Card><div style={{ fontWeight: 800, marginBottom: 6 }}>Friends isn't available in demo mode</div><div style={{ color: C.textMuted, fontSize: 13 }}>Create a free account to add friends.</div></Card></Wrap>;
-  if (friends.setupMissing) return <Wrap><Card><div style={{ fontWeight: 800, marginBottom: 6 }}>Friends needs a one-time setup</div><div style={{ color: C.textMuted, fontSize: 13, lineHeight: 1.6 }}>The journal admin needs to run <b>supabase/stage1_friends.sql</b> in the Supabase SQL Editor. Then reload this page.</div></Card></Wrap>;
+  if (friends.setupMissing) return <Wrap><Card><div style={{ fontWeight: 800, marginBottom: 6 }}>Friends needs a one-time setup</div><div style={{ color: C.textMuted, fontSize: 13, lineHeight: 1.6 }}>The journal admin needs to run <b>supabase/stage1_friends.sql</b> (and then <b>stage2_chat.sql</b>) in the Supabase SQL Editor. Then reload this page.</div></Card></Wrap>;
   if (friends.error) return <Wrap><Card><div style={{ fontWeight: 800, marginBottom: 6, color: C.red }}>Couldn't load Friends</div><div style={{ color: C.textMuted, fontSize: 13, marginBottom: 12 }}>{friends.error}</div><Btn small onClick={friends.reload}>Try again</Btn></Card></Wrap>;
   if (friends.loading) return <Wrap><div style={{ color: C.textDim, fontSize: 14 }}>Loading…</div></Wrap>;
   if (!friends.profile) return <FriendsSetup state={state} userId={userId} onDone={friends.reload} />;
@@ -3151,8 +3443,14 @@ function FriendsPage({ state, friends }) {
   const other = r => friends.people[r.from_user === userId ? r.to_user : r.from_user];
   const sent = friends.rows.filter(r => r.from_user === userId && r.status === "pending" && other(r));
   const incoming = friends.incoming.filter(r => other(r));
+  const lastMsgOf = (fid) => { for (let i = friends.msgs.length - 1; i >= 0; i--) { const m = friends.msgs[i]; if (m.sender === fid || m.receiver === fid) return m; } return null; };
   const accepted = friends.rows.filter(r => r.status === "accepted").map(r => ({ row: r, p: other(r) })).filter(x => x.p)
-    .sort((a, b) => (a.p.display_name || a.p.username).localeCompare(b.p.display_name || b.p.username));
+    .map(x => ({ ...x, last: lastMsgOf(x.p.user_id) }))
+    .sort((a, b) => {
+      const ta = a.last ? new Date(a.last.created_at).getTime() : 0, tb = b.last ? new Date(b.last.created_at).getTime() : 0;
+      if (ta !== tb) return tb - ta;
+      return (a.p.display_name || a.p.username).localeCompare(b.p.display_name || b.p.username);
+    });
   const selectedItem = accepted.find(x => x.row.id === selected);
   const noticeItems = friends.rows.filter(r => notices.includes(r.id) && other(r));
 
@@ -3174,9 +3472,9 @@ function FriendsPage({ state, friends }) {
   const Label = ({ children, count }) => (
     <div style={{ fontSize: 10, color: C.textDim, fontWeight: 800, letterSpacing: 1.4, textTransform: "uppercase", padding: "14px 16px 6px", display: "flex", gap: 6 }}>{children}{count > 0 && <span style={{ color: C.red }}>{count}</span>}</div>
   );
-  const PersonRow = ({ p, right, onClick, active, sub }) => (
+  const PersonRow = ({ p, right, onClick, active, sub, st }) => (
     <div onClick={onClick} style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 16px", cursor: onClick ? "pointer" : "default", background: active ? C.accentDim : "transparent", borderLeft: `3px solid ${active ? C.accent : "transparent"}` }}>
-      <FriendAvatar p={p} size={42} />
+      <PresenceAvatar p={p} size={42} state={st?.state} />
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ fontWeight: 700, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.display_name || p.username}</div>
         <div style={{ fontSize: 12, color: C.textDim, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sub || `@${p.username}`}</div>
@@ -3223,7 +3521,19 @@ function FriendsPage({ state, friends }) {
         <Label>Friends</Label>
         {accepted.length === 0
           ? <div style={{ padding: "8px 16px", fontSize: 13, color: C.textDim, lineHeight: 1.5 }}>No friends yet. Tap <b>+ Add friend</b> and type a username.</div>
-          : accepted.map(({ row, p }) => <PersonRow key={row.id} p={p} active={selected === row.id} onClick={() => setSelected(row.id)} />)}
+          : accepted.map(({ row, p, last }) => {
+              const un = friends.unreadBy[p.user_id] || 0;
+              const preview = last ? `${last.sender === userId ? "You: " : ""}${last.body}` : null;
+              return (
+                <PersonRow key={row.id} p={p} st={friends.statusOf(p.user_id)} active={selected === row.id} onClick={() => setSelected(row.id)} sub={preview}
+                  right={last ? (
+                    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, flexShrink: 0 }}>
+                      <span style={{ fontSize: 10.5, color: un ? C.accent2 : C.textDim }}>{fmtClock(last.created_at)}</span>
+                      {un > 0 && <span style={{ background: C.red, color: "#fff", borderRadius: 10, minWidth: 18, height: 18, padding: "0 5px", fontSize: 11, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center" }}>{un > 9 ? "9+" : un}</span>}
+                    </div>
+                  ) : null} />
+              );
+            })}
       </div>
     </div>
   );
@@ -3231,25 +3541,11 @@ function FriendsPage({ state, friends }) {
   const right = (
     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
       {selectedItem ? (
-        <>
-          <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", borderBottom: `1px solid ${C.border}`, background: C.surface }}>
-            {narrow && <button onClick={() => setSelected(null)} style={{ background: "none", border: "none", color: C.text, fontSize: 22, cursor: "pointer", padding: 0 }}>←</button>}
-            <FriendAvatar p={selectedItem.p} size={40} />
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontWeight: 800, fontSize: 15 }}>{selectedItem.p.display_name || selectedItem.p.username}</div>
-              <div style={{ fontSize: 12, color: C.accent }}>@{selectedItem.p.username}</div>
-            </div>
-          </div>
-          <div style={{ flex: 1, overflowY: "auto", padding: 24, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", gap: 10 }}>
-            <FriendAvatar p={selectedItem.p} size={96} />
-            <div style={{ fontWeight: 800, fontSize: 18 }}>{selectedItem.p.display_name || selectedItem.p.username}</div>
-            <div style={{ fontSize: 13, color: C.textMuted }}>Friends since {new Date(selectedItem.row.responded_at || selectedItem.row.created_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}</div>
-            <div style={{ fontSize: 13, color: C.textDim, maxWidth: 320, lineHeight: 1.6, marginTop: 8 }}>💬 Chat, calls and calendar sharing are coming in the next updates. They will open right here.</div>
-            <Btn small variant="danger" onClick={() => remove(selectedItem.row, `Remove ${selectedItem.p.display_name || selectedItem.p.username} from your friends?`)} style={{ marginTop: 14 }}>Remove friend</Btn>
-          </div>
-        </>
+        <ChatPanel key={selectedItem.p.user_id} userId={userId} friend={selectedItem} friends={friends} narrow={narrow}
+          onBack={() => setSelected(null)}
+          onRemove={() => remove(selectedItem.row, `Remove ${selectedItem.p.display_name || selectedItem.p.username} from your friends? Your chat with them will be deleted.`)} />
       ) : (
-        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: C.textDim, fontSize: 14, textAlign: "center", padding: 24 }}>Select a friend to see their profile</div>
+        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: C.textDim, fontSize: 14, textAlign: "center", padding: 24 }}>Select a friend to start chatting</div>
       )}
     </div>
   );
@@ -3259,7 +3555,7 @@ function FriendsPage({ state, friends }) {
       {(!narrow || !selectedItem) && left}
       {(!narrow || selectedItem) && right}
       {showAdd && <AddFriendModal userId={userId} rows={friends.rows} onClose={() => setShowAdd(false)} onSent={friends.reload} />}
-      {showEdit && <FriendsProfileEdit profile={me} userId={userId} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); friends.reload(); }} />}
+      {showEdit && <FriendsProfileEdit profile={me} userId={userId} showStatus={friends.showStatus} onShowStatus={friends.setShowStatus} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); friends.reload(); }} />}
     </div>
   );
 }
