@@ -2963,6 +2963,7 @@ function useFriends(userId, enabled) {
     const purge = async () => {
       try {
         await supabase.rpc("purge_expired_messages");
+        supabase.rpc("purge_call_signals").then(() => {}, () => {});
         const q = await supabase.rpc("voice_cleanup_list");
         const paths = Array.isArray(q.data) ? q.data.map(x => (typeof x === "string" ? x : Object.values(x || {})[0])).filter(Boolean) : [];
         if (paths.length) {
@@ -3179,7 +3180,7 @@ function pickRecorderMime() {
   return "";
 }
 
-function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
+function ChatPanel({ userId, friend, friends, calls, narrow, onBack, onRemove }) {
   const fid = friend.p.user_id;
   const list = useMemo(() => friends.msgs.filter(m => (m.sender === fid && m.receiver === userId) || (m.sender === userId && m.receiver === fid)), [friends.msgs, fid, userId]);
   const unread = friends.unreadBy[fid] || 0;
@@ -3251,6 +3252,12 @@ function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
     return () => document.removeEventListener("visibilitychange", onVis);
   }, [unread, fid]);
 
+  const dial = async (video) => {
+    setErr("");
+    if (st && st.state === "offline") { setErr(`${friend.p.display_name || friend.p.username} is offline right now. Calls only ring when the journal is open on their side.`); return; }
+    const r = await calls.start(fid, video);
+    if (!r.ok) setErr(r.error || "Could not start the call");
+  };
   const send = async () => {
     if (busy || !text.trim() || !friends.chatReady) return;
     setBusy(true); setErr("");
@@ -3269,6 +3276,10 @@ function ChatPanel({ userId, friend, friends, narrow, onBack, onRemove }) {
           <div style={{ fontWeight: 800, fontSize: 15, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{friend.p.display_name || friend.p.username}</div>
           <div style={{ fontSize: 12, color: st?.state === "online" ? C.accent2 : C.textDim }}>{statusLine(st) || `@${friend.p.username}`}</div>
         </div>
+        {calls && calls.supported && <>
+          <button onClick={() => dial(false)} title="Audio call" aria-label="Audio call" style={{ background: "none", border: `1px solid ${C.border}`, borderRadius: 10, width: 38, height: 34, fontSize: 16, cursor: "pointer", color: C.text }}>📞</button>
+          <button onClick={() => dial(true)} title="Video call" aria-label="Video call" style={{ background: "none", border: `1px solid ${C.border}`, borderRadius: 10, width: 38, height: 34, fontSize: 16, cursor: "pointer", color: C.text }}>🎥</button>
+        </>}
         <Btn small variant="ghost" onClick={onRemove} style={{ padding: "6px 12px" }}>Remove</Btn>
       </div>
       <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px", minHeight: 0, display: "flex", flexDirection: "column", gap: 4 }}>
@@ -3539,7 +3550,7 @@ function AddFriendModal({ userId, rows, onClose, onSent }) {
   );
 }
 
-function FriendsPage({ state, friends }) {
+function FriendsPage({ state, friends, calls }) {
   const userId = state.currentUser?.id;
   const narrow = useIsNarrow(760);
   const [selected, setSelected] = useState(null);
@@ -3667,7 +3678,7 @@ function FriendsPage({ state, friends }) {
   const right = (
     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
       {selectedItem ? (
-        <ChatPanel key={selectedItem.p.user_id} userId={userId} friend={selectedItem} friends={friends} narrow={narrow}
+        <ChatPanel key={selectedItem.p.user_id} userId={userId} friend={selectedItem} friends={friends} calls={calls} narrow={narrow}
           onBack={() => setSelected(null)}
           onRemove={() => remove(selectedItem.row, `Remove ${selectedItem.p.display_name || selectedItem.p.username} from your friends? Your chat with them will be deleted.`)} />
       ) : (
@@ -3685,6 +3696,327 @@ function FriendsPage({ state, friends }) {
     </div>
   );
 }
+
+// ─── CALLS (audio / video / screen share between friends) ─────────────────────
+// Needs supabase/stage4_calls.sql. The call itself goes straight between the two browsers (WebRTC).
+// Supabase only carries the short "ringing" notes. functions/api/turn.js (optional) helps strict networks connect.
+const CALL_RING_MS = 40000;
+let _iceCache = { t: 0, v: null };
+async function getIceServers() {
+  const fallback = [{ urls: "stun:stun.cloudflare.com:3478" }];
+  if (_iceCache.v && Date.now() - _iceCache.t < 10 * 60 * 1000) return _iceCache.v;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const tok = data?.session?.access_token;
+    if (!tok) return fallback;
+    const r = await fetch("/api/turn", { method: "POST", headers: { Authorization: `Bearer ${tok}` } });
+    if (!r.ok) return fallback;
+    const j = await r.json();
+    let list = Array.isArray(j.iceServers) ? j.iceServers : j.iceServers ? [j.iceServers] : [];
+    list = list.map(x => ({ ...x, urls: [].concat(x.urls || []).filter(u => !/:53(\?|$)/.test(u)) })).filter(x => x.urls.length);
+    if (!list.length) return fallback;
+    _iceCache = { t: Date.now(), v: list };
+    return list;
+  } catch (e) { return fallback; }
+}
+
+function useCalls(userId, enabled, friends) {
+  const [call, setCall] = useState(null);
+  const [media, setMedia] = useState({ local: null, remote: null });
+  const R = useRef({ pc: null, stream: null, remote: null, cam: null, screen: null, vsender: null, pending: [], haveRemote: false, ring: null, disc: null, queue: Promise.resolve(), id: null, peer: null, hide: null });
+  const callRef = useRef(null); callRef.current = call;
+  const peopleRef = useRef({}); peopleRef.current = friends.people;
+  const handleRef = useRef(null);
+  const supported = typeof window !== "undefined" && !!window.RTCPeerConnection && !!navigator.mediaDevices?.getUserMedia;
+  const canShare = supported && !!navigator.mediaDevices?.getDisplayMedia;
+
+  const signal = useCallback(async (to, callId, kind, payload = {}) => {
+    const { error } = await supabase.from("call_signals").insert({ call_id: callId, to_user: to, kind, payload });
+    if (error) return { ok: false, error: isMissingErr(error) ? "Calls need a one-time setup (stage4_calls.sql)." : error.message };
+    return { ok: true };
+  }, []);
+
+  const teardown = useCallback(() => {
+    const r = R.current;
+    clearTimeout(r.ring); clearTimeout(r.disc);
+    try { r.pc && r.pc.close(); } catch (e) {}
+    [r.stream && r.stream.getTracks(), r.cam ? [r.cam] : [], r.screen ? [r.screen] : []].flat().filter(Boolean).forEach(t => { try { t.stop(); } catch (e) {} });
+    Object.assign(r, { pc: null, stream: null, remote: null, cam: null, screen: null, vsender: null, pending: [], haveRemote: false, ring: null, disc: null, id: null, peer: null });
+    setMedia({ local: null, remote: null });
+  }, []);
+
+  const endCall = useCallback((reason, sig) => {
+    const r = R.current;
+    if (sig && r.peer && r.id) signal(r.peer, r.id, sig);
+    const id = r.id;
+    teardown();
+    setCall(c => (c ? { ...c, phase: "ended", note: reason } : c));
+    clearTimeout(r.hide);
+    r.hide = setTimeout(() => setCall(c => (c && c.phase === "ended" && (!id || c.id === id) ? null : c)), /Missed/.test(reason) ? 7000 : 2500);
+  }, [signal, teardown]);
+
+  const refreshLocal = useCallback((notify = true) => {
+    const r = R.current;
+    const track = r.screen || r.cam;
+    setMedia(m => ({ ...m, local: track ? new MediaStream([track]) : null }));
+    setCall(c => (c ? { ...c, cam: !!r.cam, screen: !!r.screen } : c));
+    if (notify && r.peer && r.id) signal(r.peer, r.id, "media", { cam: !!track, screen: !!r.screen });
+  }, [signal]);
+
+  const setupLocal = useCallback(async (peerId, callId, wantVideo) => {
+    const r = R.current;
+    let stream, note = "";
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: wantVideo ? { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } : false });
+    } catch (e) {
+      if (!wantVideo) throw new Error("Microphone is blocked. Allow the microphone for this site in your browser settings.");
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); note = "Camera is blocked, so this call is audio only."; }
+      catch (e2) { throw new Error("Microphone and camera are blocked. Allow them for this site in your browser settings."); }
+    }
+    const pc = new RTCPeerConnection({ iceServers: await getIceServers() });
+    r.pc = pc; r.stream = stream; r.pending = []; r.haveRemote = false;
+    r.remote = new MediaStream();
+    pc.onicecandidate = (e) => { if (e.candidate) signal(peerId, callId, "ice", { c: e.candidate.toJSON() }); };
+    pc.ontrack = (e) => { r.remote.addTrack(e.track); setMedia(m => ({ ...m, remote: r.remote })); };
+    pc.onconnectionstatechange = () => {
+      const st = pc.connectionState;
+      if (st === "connected") {
+        clearTimeout(r.disc); clearTimeout(r.ring);
+        setCall(c => (c && c.phase !== "ended" ? { ...c, phase: "connected", startedAt: c.startedAt || Date.now(), note: "" } : c));
+        signal(peerId, callId, "media", { cam: !!(r.screen || r.cam), screen: !!r.screen });
+      } else if (st === "disconnected") {
+        clearTimeout(r.disc); r.disc = setTimeout(() => endCall("Connection lost", "end"), 12000);
+      } else if (st === "failed") endCall("Connection failed", "end");
+    };
+    pc.addTrack(stream.getAudioTracks()[0], stream);
+    const vt = stream.getVideoTracks()[0] || null;
+    r.cam = vt;
+    r.vsender = pc.addTransceiver(vt || "video", { direction: "sendrecv", streams: [stream] }).sender;
+    setCall(c => (c ? { ...c, mic: true, cam: !!vt, note: note || c.note } : c));
+    setMedia({ local: vt ? new MediaStream([vt]) : null, remote: null });
+  }, [signal, endCall]);
+
+  const start = useCallback(async (peerId, video) => {
+    const r = R.current;
+    if (!supported) return { ok: false, error: "Your browser can't make calls." };
+    if (r.id || (callRef.current && callRef.current.phase !== "ended")) return { ok: false, error: "You are already in a call." };
+    const id = (crypto.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    r.id = id; r.peer = peerId;
+    setCall({ id, peer: peerId, dir: "out", video: !!video, phase: "ringing", note: "Calling…", mic: true, cam: false, screen: false, remoteCam: false });
+    try { await setupLocal(peerId, id, !!video); }
+    catch (e) { endCall(e.message || "Could not start the call", null); return { ok: false, error: e.message }; }
+    const sg = await signal(peerId, id, "invite", { video: !!video });
+    if (!sg.ok) { endCall(sg.error, null); return sg; }
+    r.ring = setTimeout(() => endCall("No answer", "cancel"), CALL_RING_MS);
+    return { ok: true };
+  }, [supported, setupLocal, signal, endCall]);
+
+  const accept = useCallback(async () => {
+    const r = R.current, c = callRef.current;
+    if (!c || c.phase !== "incoming") return;
+    clearTimeout(r.ring);
+    setCall(x => (x ? { ...x, phase: "connecting", note: "Connecting…" } : x));
+    try { await setupLocal(c.peer, c.id, c.video); }
+    catch (e) { endCall(e.message || "Could not answer", "decline"); return; }
+    await signal(c.peer, c.id, "accept");
+  }, [setupLocal, signal, endCall]);
+  const decline = useCallback(() => endCall("Call declined", "decline"), [endCall]);
+  const hangup = useCallback(() => {
+    const c = callRef.current;
+    endCall("Call ended", c && c.phase === "ringing" ? "cancel" : "end");
+  }, [endCall]);
+
+  const toggleMic = useCallback(() => {
+    const t = R.current.stream && R.current.stream.getAudioTracks()[0];
+    if (!t) return;
+    t.enabled = !t.enabled;
+    setCall(c => (c ? { ...c, mic: t.enabled } : c));
+  }, []);
+  const toggleCam = useCallback(async () => {
+    const r = R.current;
+    if (!r.pc || !r.vsender) return;
+    if (r.screen) { r.screen.stop(); r.screen = null; }
+    if (r.cam) { r.cam.stop(); r.cam = null; await r.vsender.replaceTrack(null); refreshLocal(); return; }
+    try {
+      const s2 = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } });
+      r.cam = s2.getVideoTracks()[0];
+      await r.vsender.replaceTrack(r.cam);
+      refreshLocal();
+    } catch (e) { setCall(c => (c ? { ...c, note: "Camera is blocked or not available." } : c)); }
+  }, [refreshLocal]);
+  const stopScreen = useCallback(async () => {
+    const r = R.current;
+    if (!r.screen) return;
+    try { r.screen.stop(); } catch (e) {}
+    r.screen = null;
+    try { r.vsender && await r.vsender.replaceTrack(r.cam || null); } catch (e) {}
+    refreshLocal();
+  }, [refreshLocal]);
+  const toggleScreen = useCallback(async () => {
+    const r = R.current;
+    if (!r.pc || !r.vsender) return;
+    if (r.screen) { stopScreen(); return; }
+    try {
+      const ds = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      r.screen = ds.getVideoTracks()[0];
+      r.screen.onended = () => stopScreen();
+      await r.vsender.replaceTrack(r.screen);
+      refreshLocal();
+    } catch (e) { /* the person cancelled the picker */ }
+  }, [refreshLocal, stopScreen]);
+
+  // What to do with each note from the other person (one at a time, in order)
+  handleRef.current = async (row) => {
+    const r = R.current;
+    const { kind, call_id, from_user, payload = {} } = row;
+    if (kind === "invite") {
+      if (r.id) { signal(from_user, call_id, "busy"); return; }
+      if (Date.now() - new Date(row.created_at).getTime() > 60000) return;
+      r.id = call_id; r.peer = from_user;
+      setCall({ id: call_id, peer: from_user, dir: "in", video: !!payload.video, phase: "incoming", note: "", mic: true, cam: false, screen: false, remoteCam: false });
+      clearTimeout(r.ring);
+      r.ring = setTimeout(() => endCall("Missed call", null), CALL_RING_MS + 5000);
+      return;
+    }
+    if (call_id !== r.id || from_user !== r.peer) return;
+    const flush = async () => {
+      r.haveRemote = true;
+      for (const c of r.pending.splice(0)) { try { await r.pc.addIceCandidate(c); } catch (e) {} }
+    };
+    if (kind === "accept") {
+      clearTimeout(r.ring);
+      setCall(c => (c ? { ...c, phase: "connecting", note: "Connecting…" } : c));
+      if (!r.pc) return;
+      const offer = await r.pc.createOffer();
+      await r.pc.setLocalDescription(offer);
+      await signal(r.peer, r.id, "offer", { sdp: { type: r.pc.localDescription.type, sdp: r.pc.localDescription.sdp } });
+    } else if (kind === "offer") {
+      if (!r.pc) return;
+      await r.pc.setRemoteDescription(payload.sdp);
+      await flush();
+      const ans = await r.pc.createAnswer();
+      await r.pc.setLocalDescription(ans);
+      await signal(r.peer, r.id, "answer", { sdp: { type: r.pc.localDescription.type, sdp: r.pc.localDescription.sdp } });
+    } else if (kind === "answer") {
+      if (!r.pc) return;
+      await r.pc.setRemoteDescription(payload.sdp);
+      await flush();
+    } else if (kind === "ice") {
+      if (!r.pc || !payload.c) return;
+      if (r.haveRemote) { try { await r.pc.addIceCandidate(payload.c); } catch (e) {} } else r.pending.push(payload.c);
+    } else if (kind === "media") {
+      setCall(c => (c ? { ...c, remoteCam: !!payload.cam, remoteScreen: !!payload.screen } : c));
+    } else if (kind === "decline") endCall("Call declined", null);
+    else if (kind === "busy") endCall("They are on another call", null);
+    else if (kind === "cancel") endCall(`Missed call`, null);
+    else if (kind === "end") endCall("Call ended", null);
+  };
+
+  useEffect(() => {
+    if (!enabled || !userId) return;
+    const ch = supabase.channel(`calls-${userId}`)
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "call_signals", filter: `to_user=eq.${userId}` }, (p) => {
+        R.current.queue = R.current.queue.then(() => handleRef.current(p.new)).catch(() => {});
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(ch); if (R.current.id) { const r = R.current; if (r.peer && r.id) signal(r.peer, r.id, "end"); } teardown(); setCall(null); };
+  }, [enabled, userId, signal, teardown]);
+
+  // Closing the tab hangs up
+  useEffect(() => {
+    const bye = () => { const r = R.current; if (r.id && r.peer) signal(r.peer, r.id, "end"); };
+    window.addEventListener("pagehide", bye);
+    return () => window.removeEventListener("pagehide", bye);
+  }, [signal]);
+
+  return { call, media, supported, canShare, start, accept, decline, hangup, toggleMic, toggleCam, toggleScreen };
+}
+
+function StreamVideo({ stream, muted, style }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const v = ref.current; if (!v) return;
+    if (v.srcObject !== stream) v.srcObject = stream || null;
+    if (stream) { const pr = v.play(); if (pr && pr.catch) pr.catch(() => {}); }
+  }, [stream]);
+  return <video ref={ref} autoPlay playsInline muted={muted} style={style} />;
+}
+
+function CallOverlay({ calls, friends }) {
+  const c = calls.call;
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { if (!c) return; const t = setInterval(() => setNow(Date.now()), 500); return () => clearInterval(t); }, [!!c]);
+
+  // Ringtone while a call is coming in
+  const incoming = c && c.phase === "incoming";
+  useEffect(() => {
+    if (!incoming) return;
+    let ctx, timer, stopped = false;
+    try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+    const beep = (f, at, dur) => { const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = f; g.gain.value = 0.08; o.connect(g); g.connect(ctx.destination); o.start(ctx.currentTime + at); o.stop(ctx.currentTime + at + dur); };
+    const ring = () => { if (stopped) return; if (ctx.state === "suspended") ctx.resume().catch(() => {}); beep(880, 0, 0.35); beep(660, 0.45, 0.35); };
+    ring(); timer = setInterval(ring, 2200);
+    const title = document.title; let flip = false;
+    const tt = setInterval(() => { flip = !flip; document.title = flip ? "📞 Incoming call…" : title; }, 900);
+    return () => { stopped = true; clearInterval(timer); clearInterval(tt); document.title = title; try { ctx.close(); } catch (e) {} };
+  }, [incoming]);
+
+  if (!c) return null;
+  const p = friends.people[c.peer] || { username: "friend" };
+  const name = p.display_name || p.username;
+  const dur = c.startedAt ? fmtDur(Math.max(0, (now - c.startedAt) / 1000)) : "";
+  const status = c.phase === "ended" ? c.note : c.phase === "connected" ? dur : c.phase === "incoming" ? `Incoming ${c.video ? "video" : "audio"} call` : c.phase === "ringing" ? "Ringing…" : "Connecting…";
+  const round = (bg, fg = "#fff") => ({ width: 54, height: 54, borderRadius: "50%", border: "none", background: bg, color: fg, fontSize: 22, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" });
+  const sub = (on) => ({ ...round(on ? "#fff" : "#ffffff22", on ? "#111" : "#fff") });
+
+  if (c.phase === "incoming") {
+    return (
+      <div style={{ position: "fixed", inset: 0, zIndex: 500, background: "#000d", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+        <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: 18, padding: "30px 28px", width: 320, maxWidth: "100%", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+          <FriendAvatar p={p} size={92} />
+          <div style={{ fontWeight: 800, fontSize: 20 }}>{name}</div>
+          <div style={{ fontSize: 13, color: C.textMuted }}>{status}</div>
+          <div style={{ display: "flex", gap: 36, marginTop: 18 }}>
+            <div style={{ textAlign: "center" }}><button onClick={calls.decline} style={round("#e5484d")} aria-label="Decline">✕</button><div style={{ fontSize: 11.5, color: C.textDim, marginTop: 6 }}>Decline</div></div>
+            <div style={{ textAlign: "center" }}><button onClick={calls.accept} style={round("#2fbf71")} aria-label="Accept">{c.video ? "🎥" : "📞"}</button><div style={{ fontSize: 11.5, color: C.textDim, marginTop: 6 }}>Accept</div></div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const showRemoteVideo = c.phase === "connected" && c.remoteCam;
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 500, background: "#0b0d10", color: "#fff", display: "flex", flexDirection: "column" }}>
+      <div style={{ position: "relative", flex: 1, minHeight: 0, background: "#000" }}>
+        <StreamVideo stream={media_remote(calls)} muted={false} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", background: "#000" }} />
+        {!showRemoteVideo && (
+          <div style={{ position: "absolute", inset: 0, background: "#0b0d10", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12, textAlign: "center", padding: 20 }}>
+            <FriendAvatar p={p} size={120} />
+            <div style={{ fontWeight: 800, fontSize: 22 }}>{name}</div>
+            <div style={{ fontSize: 14, color: "#ffffffaa" }}>{status}</div>
+            {c.phase !== "ended" && c.note && <div style={{ fontSize: 12.5, color: C.yellow, maxWidth: 320 }}>{c.note}</div>}
+          </div>
+        )}
+        {showRemoteVideo && <div style={{ position: "absolute", top: 12, left: 14, fontSize: 13, background: "#0009", borderRadius: 8, padding: "4px 10px" }}>{name} · {dur}{c.remoteScreen ? " · sharing screen" : ""}</div>}
+        {calls.media.local && (
+          <div style={{ position: "absolute", right: 12, bottom: 12, width: 132, aspectRatio: "3 / 4", borderRadius: 12, overflow: "hidden", border: "2px solid #ffffff33", background: "#000" }}>
+            <StreamVideo stream={calls.media.local} muted style={{ width: "100%", height: "100%", objectFit: c.screen ? "contain" : "cover", transform: c.screen ? "none" : "scaleX(-1)" }} />
+          </div>
+        )}
+      </div>
+      {c.phase !== "ended" && (
+        <div style={{ display: "flex", justifyContent: "center", gap: 16, padding: "16px 12px calc(16px + env(safe-area-inset-bottom, 0px))", background: "#111418" }}>
+          <button onClick={calls.toggleMic} style={sub(!c.mic)} aria-label="Mute" title={c.mic ? "Mute microphone" : "Unmute microphone"}>{c.mic ? "🎤" : "🔇"}</button>
+          <button onClick={calls.toggleCam} style={sub(!c.cam)} aria-label="Camera" title={c.cam ? "Turn camera off" : "Turn camera on"}>{c.cam ? "📷" : "🚫"}</button>
+          {calls.canShare && <button onClick={calls.toggleScreen} style={sub(c.screen)} aria-label="Share screen" title={c.screen ? "Stop sharing" : "Share your screen"}>🖥️</button>}
+          <button onClick={calls.hangup} style={round("#e5484d")} aria-label="Hang up">📞</button>
+        </div>
+      )}
+    </div>
+  );
+}
+const media_remote = (calls) => calls.media.remote;
 
 // ─── SIDEBAR ──────────────────────────────────────────────────────────────────
 const NAV = [
@@ -13015,6 +13347,7 @@ export default function App() {
   const [loadError, setLoadError] = useState(null);
   const [retryTick, setRetryTick] = useState(0);
   const friends = useFriends(state.currentUser?.id, !!state.currentUser && !state.isDemo && cloudLoaded);
+  const calls = useCalls(state.currentUser?.id, !!state.currentUser && !state.isDemo && cloudLoaded, friends);
   // True only when the cloud genuinely returned "no row for this user" (even
   // after loadCloudStateWithRetry's built-in retry) AND there's no local
   // backup to recover from. This pauses the app on a confirmation screen
@@ -13328,7 +13661,7 @@ export default function App() {
     emotions: gatedPage("emotions", <EmotionsScore state={state} dispatch={dispatch} setPage={setPage} />, "Edge Score is a Journal Plus feature", "Track your Behavioral Edge Score, emotional patterns, and coaching insights."),
     finances: gatedPage("finances", <Finances state={state} dispatch={dispatch} />, "Prop Firm Tracker is a Journal Plus feature", "Track evaluation costs, payouts, ROI, and breached accounts across every prop firm."),
     livecapital: gatedPage("livecapital", <LiveCapital state={state} dispatch={dispatch} setPage={setPage} />, "Live Capital is a Journal Plus feature", "Track live account drawdown, risk buffer, growth pacing, and capital rules."),
-    friends: <FriendsPage state={state} friends={friends} />,
+    friends: <FriendsPage state={state} friends={friends} calls={calls} />,
     settings: <Settings state={state} dispatch={dispatch} />,
   };
 
@@ -13391,6 +13724,7 @@ export default function App() {
         </div>
       </div>
       </PrivacyGuard>
+      <CallOverlay calls={calls} friends={friends} />
     </>
   );
 }
