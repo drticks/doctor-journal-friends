@@ -3461,10 +3461,9 @@ function FriendsSetup({ state, userId, onDone }) {
   );
 }
 
-function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, calShare, onClose, onSaved }) {
+function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, onClose, onSaved }) {
   const [name, setName] = useState(profile.display_name || "");
   const [show, setShow] = useState(showStatus !== false);
-  const [shareCal, setShareCal] = useState(!!calShare?.shared);
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState("");
   const [busy, setBusy] = useState(false);
@@ -3477,7 +3476,6 @@ function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, calShar
       const { error } = await supabase.from("profiles").update(patch).eq("user_id", userId);
       if (error) throw error;
       if (onShowStatus && show !== (showStatus !== false)) { const r = await onShowStatus(show); if (r && !r.ok) throw new Error(r.error || "Could not save status setting"); }
-      if (calShare && calShare.ready && shareCal !== !!calShare.shared) { const r = await calShare.setSharing(shareCal); if (!r.ok) throw new Error(r.error || "Could not change calendar sharing"); }
       onSaved();
     } catch (e) { setErr(e.message || "Could not save"); }
     setBusy(false);
@@ -3491,12 +3489,6 @@ function FriendsProfileEdit({ profile, userId, showStatus, onShowStatus, calShar
         <input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)} style={{ marginTop: 3 }} />
         <span>Show my online status and last seen to my friends. If this is off, you won't see theirs either.</span>
       </label>
-      {calShare && (
-        <label style={{ display: "flex", gap: 10, alignItems: "flex-start", marginTop: 12, fontSize: 13, color: C.textMuted, lineHeight: 1.5, cursor: calShare.ready ? "pointer" : "default", opacity: calShare.ready ? 1 : 0.6 }}>
-          <input type="checkbox" checked={shareCal} disabled={!calShare.ready} onChange={e => setShareCal(e.target.checked)} style={{ marginTop: 3 }} />
-          <span><b style={{ color: C.text }}>Share my trading calendar with my friends (view only).</b> They can see your last 24 months of trades: results, notes, screenshots and calendar notes. They can't change anything. Turning this off deletes the shared copy.{!calShare.ready && <i> Needs stage5_calendar.sql first.</i>}</span>
-        </label>
-      )}
       {err && <div style={{ color: C.red, fontSize: 13, marginTop: 10 }}>{err}</div>}
       <Btn onClick={save} disabled={busy} style={{ width: "100%", justifyContent: "center", marginTop: 16 }}>{busy ? "Saving…" : "Save"}</Btn>
     </FriendsModalShell>
@@ -3566,6 +3558,7 @@ function FriendsPage({ state, friends, calls, calShare }) {
   const [showAdd, setShowAdd] = useState(false);
   const [showEdit, setShowEdit] = useState(false);
   const [calFor, setCalFor] = useState(null);
+  const [showCalSettings, setShowCalSettings] = useState(false);
   const [notices, setNotices] = useState([]);
   const [busyId, setBusyId] = useState("");
   const [actionErr, setActionErr] = useState("");
@@ -3640,6 +3633,14 @@ function FriendsPage({ state, friends, calls, calShare }) {
         </div>
         <Btn small onClick={() => setShowAdd(true)}>+ Add friend</Btn>
       </div>
+      {calShare && (
+        <div onClick={() => setShowCalSettings(true)} style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 16px", borderBottom: `1px solid ${C.border}`, cursor: "pointer", fontSize: 12.5 }}>
+          <span>📅</span>
+          <span style={{ color: C.textMuted }}>Calendar sharing: <b style={{ color: calShare.shared ? C.accent2 : C.textDim }}>{calShare.shared ? "ON" : "OFF"}</b></span>
+          <span style={{ flex: 1 }} />
+          <span style={{ color: C.accent, fontWeight: 700 }}>Manage ›</span>
+        </div>
+      )}
       <div style={{ flex: 1, overflowY: "auto", minHeight: 0, paddingBottom: 12 }}>
         {actionErr && <div style={{ color: C.red, fontSize: 12.5, padding: "10px 16px" }}>{actionErr}</div>}
         {noticeItems.length > 0 && <>
@@ -3702,8 +3703,9 @@ function FriendsPage({ state, friends, calls, calShare }) {
       {(!narrow || !selectedItem) && left}
       {(!narrow || selectedItem) && right}
       {showAdd && <AddFriendModal userId={userId} rows={friends.rows} onClose={() => setShowAdd(false)} onSent={friends.reload} />}
+      {showCalSettings && calShare && <CalendarShareSettings state={state} calShare={calShare} friendList={accepted} onClose={() => setShowCalSettings(false)} />}
       {calFor && <FriendCalendarModal friend={calFor} onClose={() => setCalFor(null)} />}
-      {showEdit && <FriendsProfileEdit calShare={calShare} profile={me} userId={userId} showStatus={friends.showStatus} onShowStatus={friends.setShowStatus} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); friends.reload(); }} />}
+      {showEdit && <FriendsProfileEdit profile={me} userId={userId} showStatus={friends.showStatus} onShowStatus={friends.setShowStatus} onClose={() => setShowEdit(false)} onSaved={() => { setShowEdit(false); friends.reload(); }} />}
     </div>
   );
 }
@@ -4033,7 +4035,10 @@ const media_remote = (calls) => calls.media.remote;
 // Needs supabase/stage5_calendar.sql. While sharing is ON, a copy of your trades is kept in
 // the database for your accepted friends to look at. They cannot change it. OFF deletes it.
 const CAL_MAX_BYTES = 4500000;
-function buildCalendarSnapshot(state) {
+function buildCalendarSnapshot(state, pickedIds) {
+  const allIds = (state.accounts || []).map(a => a.id);
+  const ids = new Set(Array.isArray(pickedIds) ? pickedIds : allIds);
+  const everyAccount = allIds.every(id => ids.has(id));
   const cutoff = new Date(); cutoff.setMonth(cutoff.getMonth() - 24);
   const cut = cutoff.toISOString().slice(0, 10);
   const pick = (t) => ({
@@ -4043,12 +4048,13 @@ function buildCalendarSnapshot(state) {
     account: t.account,
     screenshots: (t.screenshots || []).filter(x => x && typeof x.url === "string" && !x.url.startsWith("data:")).map(x => ({ id: x.id, url: x.url, linkUrl: x.linkUrl, timeframe: x.timeframe })),
   });
-  let trades = (state.trades || []).filter(t => t && t.date && t.date.slice(0, 10) >= cut).map(pick)
+  let trades = (state.trades || []).filter(t => t && t.date && t.date.slice(0, 10) >= cut && ids.has(t.account)).map(pick)
     .sort((x, y) => String(y.date).localeCompare(String(x.date)));
   const dayNotes = {};
-  Object.entries(state.journalNotes || {}).forEach(([d, v]) => { if (d >= cut && v && v.calendarNote) dayNotes[d] = v.calendarNote; });
-  const accounts = (state.accounts || []).map(a => ({ id: a.id, name: a.name }));
-  const make = () => ({ v: 1, accounts, trades, dayNotes });
+  // Day notes belong to the whole journal, not one account, so they are shared only when every account is shared
+  if (everyAccount) Object.entries(state.journalNotes || {}).forEach(([d, v]) => { if (d >= cut && v && v.calendarNote) dayNotes[d] = v.calendarNote; });
+  const accounts = (state.accounts || []).filter(a => ids.has(a.id)).map(a => ({ id: a.id, name: a.name }));
+  const make = () => ({ v: 1, accounts, trades, dayNotes, sharedAccountIds: [...ids] });
   let json = JSON.stringify(make());
   while (json.length > CAL_MAX_BYTES && trades.length > 10) { trades = trades.slice(0, Math.floor(trades.length * 0.85)); json = JSON.stringify(make()); }
   return { data: make(), json };
@@ -4060,17 +4066,28 @@ function useCalendarShare(userId, enabled, state) {
   const [loaded, setLoaded] = useState(false);
   const [err, setErr] = useState("");
   const [lastSync, setLastSync] = useState(null);
+  const [accountIds, setAccountIdsState] = useState(null); // null = not chosen yet (all accounts)
+  const [blocked, setBlockedList] = useState([]);
+  const [blocksReady, setBlocksReady] = useState(true);
+  const accRef = useRef(null);
   const lastJson = useRef("");
   const stateRef = useRef(state); stateRef.current = state;
 
-  useEffect(() => { setShared(false); setLoaded(false); setErr(""); setLastSync(null); lastJson.current = ""; }, [userId, enabled]);
+  useEffect(() => { setShared(false); setLoaded(false); setErr(""); setLastSync(null); setAccountIdsState(null); accRef.current = null; setBlockedList([]); setBlocksReady(true); lastJson.current = ""; }, [userId, enabled]);
   useEffect(() => {
     if (!enabled || !userId) return;
     let dead = false;
-    supabase.from("friend_calendars").select("owner, updated_at").eq("owner", userId).maybeSingle().then(r => {
+    supabase.from("friend_calendars").select("owner, updated_at, ids:data->sharedAccountIds").eq("owner", userId).maybeSingle().then(r => {
       if (dead) return;
       if (r.error) { if (isMissingErr(r.error)) setReady(false); setLoaded(true); return; }
-      setReady(true); setShared(!!r.data); if (r.data) setLastSync(r.data.updated_at); setLoaded(true);
+      setReady(true); setShared(!!r.data);
+      if (r.data) { setLastSync(r.data.updated_at); if (Array.isArray(r.data.ids)) { accRef.current = r.data.ids; setAccountIdsState(r.data.ids); } }
+      setLoaded(true);
+    });
+    supabase.from("calendar_blocks").select("friend").then(r => {
+      if (dead) return;
+      if (r.error) { if (isMissingErr(r.error)) setBlocksReady(false); return; }
+      setBlocksReady(true); setBlockedList((r.data || []).map(x => x.friend));
     });
     return () => { dead = true; };
   }, [enabled, userId]);
@@ -4078,7 +4095,7 @@ function useCalendarShare(userId, enabled, state) {
   const push = useCallback(async () => {
     const st = stateRef.current;
     if (!userId || !(st.trades || []).length) return { ok: true };
-    const { data, json } = buildCalendarSnapshot(st);
+    const { data, json } = buildCalendarSnapshot(st, accRef.current);
     if (json === lastJson.current) return { ok: true };
     const now = new Date().toISOString();
     const { error } = await supabase.from("friend_calendars").upsert({ owner: userId, data, updated_at: now }, { onConflict: "owner" });
@@ -4092,7 +4109,7 @@ function useCalendarShare(userId, enabled, state) {
     if (!enabled || !shared) return;
     const t = setTimeout(push, 5000);
     return () => clearTimeout(t);
-  }, [enabled, shared, state.trades, state.journalNotes, state.accounts, push]);
+  }, [enabled, shared, state.trades, state.journalNotes, state.accounts, accountIds, push]);
 
   const setSharing = useCallback(async (on) => {
     if (on) {
@@ -4107,7 +4124,87 @@ function useCalendarShare(userId, enabled, state) {
     lastJson.current = ""; setShared(false); setLastSync(null); return { ok: true };
   }, [push, userId]);
 
-  return { shared, ready, loaded, err, lastSync, setSharing };
+  const setAccounts = useCallback(async (ids) => {
+    accRef.current = ids; setAccountIdsState(ids);
+    if (!shared) return { ok: true };
+    lastJson.current = "";
+    return await push();
+  }, [shared, push]);
+
+  const setBlocked = useCallback(async (friendId, on) => {
+    const r = on
+      ? await supabase.from("calendar_blocks").insert({ friend: friendId })
+      : await supabase.from("calendar_blocks").delete().eq("friend", friendId);
+    if (r.error) return { ok: false, error: isMissingErr(r.error) ? "Needs a one-time setup (stage5b_calendar_access.sql)." : r.error.message };
+    setBlockedList(b => (on ? [...new Set([...b, friendId])] : b.filter(x => x !== friendId)));
+    return { ok: true };
+  }, []);
+
+  return { shared, ready, loaded, err, lastSync, setSharing, accountIds, setAccounts, blocked, blocksReady, setBlocked };
+}
+
+function CalendarShareSettings({ state, calShare, friendList, onClose }) {
+  const accounts = state.accounts || [];
+  const chosen = new Set(calShare.accountIds || accounts.map(a => a.id));
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+  const run = async (key, fn) => { setBusy(key); setErr(""); const r = await fn(); if (r && !r.ok) setErr(r.error || "Something went wrong"); setBusy(""); };
+  const toggleAcc = (id) => {
+    const n = new Set(chosen);
+    if (n.has(id)) { if (n.size <= 1) { setErr("Pick at least one account to share, or turn sharing off."); return; } n.delete(id); } else n.add(id);
+    run("acc", () => calShare.setAccounts([...n]));
+  };
+  const box = { background: C.surfaceHigh, border: `1px solid ${C.border}`, borderRadius: 12, padding: 14, marginBottom: 14 };
+  return (
+    <FriendsModalShell title="Calendar sharing" onClose={onClose}>
+      {!calShare.ready && <div style={{ color: C.yellow, fontSize: 13, lineHeight: 1.6, marginBottom: 12 }}>Calendar sharing needs a one-time setup. The journal admin must run <b>supabase/stage5_calendar.sql</b> (then <b>stage5b_calendar_access.sql</b>) in the Supabase SQL Editor.</div>}
+      <div style={box}>
+        <label style={{ display: "flex", gap: 10, alignItems: "flex-start", cursor: calShare.ready ? "pointer" : "default" }}>
+          <input type="checkbox" checked={!!calShare.shared} disabled={!calShare.ready || busy === "on"} style={{ marginTop: 3 }}
+            onChange={e => run("on", async () => {
+              if (e.target.checked && !calShare.accountIds) { const r0 = await calShare.setAccounts(accounts.map(a => a.id)); if (r0 && !r0.ok) return r0; }
+              return calShare.setSharing(e.target.checked);
+            })} />
+          <span style={{ fontSize: 13, color: C.textMuted, lineHeight: 1.55 }}>
+            <b style={{ color: C.text }}>Share my trading calendar with friends (view only)</b><br />
+            Friends can see your last 24 months of trades from the accounts you pick below: results, notes and screenshots. They can't change anything. Turning this off deletes the shared copy.
+          </span>
+        </label>
+      </div>
+      <div style={{ ...box, opacity: calShare.ready ? 1 : 0.6 }}>
+        <div style={{ fontWeight: 800, fontSize: 13.5, marginBottom: 8 }}>Which accounts to share</div>
+        {accounts.length === 0 && <div style={{ fontSize: 13, color: C.textDim }}>You have no accounts yet.</div>}
+        {accounts.map(a => (
+          <label key={a.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0", fontSize: 14, cursor: "pointer" }}>
+            <input type="checkbox" checked={chosen.has(a.id)} disabled={!calShare.ready || busy === "acc"} onChange={() => toggleAcc(a.id)} />
+            <span>{a.name}</span>
+          </label>
+        ))}
+        <div style={{ fontSize: 11.5, color: C.textDim, marginTop: 8, lineHeight: 1.5 }}>Accounts you leave unticked stay private. A new account you add later is not shared until you tick it. Your calendar day notes are shared only when every account is ticked.</div>
+      </div>
+      <div style={{ ...box, marginBottom: 0 }}>
+        <div style={{ fontWeight: 800, fontSize: 13.5, marginBottom: 4 }}>Who can open it</div>
+        <div style={{ fontSize: 11.5, color: C.textDim, marginBottom: 8, lineHeight: 1.5 }}>All your friends can open it by default. Tap <b>Stop access</b> to block one friend. They are not told. They just see "no calendar shared".</div>
+        {!calShare.blocksReady && <div style={{ color: C.yellow, fontSize: 12.5, marginBottom: 8 }}>Needs <b>stage5b_calendar_access.sql</b> to be run first.</div>}
+        {friendList.length === 0 && <div style={{ fontSize: 13, color: C.textDim }}>You have no friends yet.</div>}
+        {friendList.map(({ p }) => {
+          const isBlocked = calShare.blocked.includes(p.user_id);
+          return (
+            <div key={p.user_id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 0" }}>
+              <FriendAvatar p={p} size={34} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontWeight: 700, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.display_name || p.username}</div>
+                <div style={{ fontSize: 11.5, color: isBlocked ? C.red : C.accent2 }}>{isBlocked ? "Access stopped" : "Can view"}</div>
+              </div>
+              <Btn small variant={isBlocked ? "primary" : "danger"} disabled={!calShare.blocksReady || busy === p.user_id} onClick={() => run(p.user_id, () => calShare.setBlocked(p.user_id, !isBlocked))} style={{ padding: "6px 12px" }}>{isBlocked ? "Allow access" : "Stop access"}</Btn>
+            </div>
+          );
+        })}
+      </div>
+      {(err || calShare.err) && <div style={{ color: C.red, fontSize: 12.5, marginTop: 12 }}>{err || calShare.err}</div>}
+      <Btn onClick={onClose} style={{ width: "100%", justifyContent: "center", marginTop: 16 }}>Done</Btn>
+    </FriendsModalShell>
+  );
 }
 
 function FriendCalendarModal({ friend, onClose }) {
