@@ -574,7 +574,7 @@ function WelcomeModal({ state, dispatch }) {
 }
 
 // Where people go to buy Journal Plus. Change the handle here.
-const PLUS_CONTACT_INSTAGRAM = "the.y.trader";
+const PLUS_CONTACT_INSTAGRAM = "dr.ticks";
 function PlusContactBox({ email }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
@@ -3449,7 +3449,7 @@ function FriendsSetup({ state, userId, onDone }) {
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <Inp label="Display name" value={name} onChange={setName} placeholder="Your name" />
             <div>
-              <Inp label="Username" value={username} onChange={v => setUsername(v.toLowerCase().replace(/^@/, "").replace(/[^a-z0-9_.]/g, "").slice(0, 20))} placeholder="e.g. the.y.trader" />
+              <Inp label="Username" value={username} onChange={v => setUsername(v.toLowerCase().replace(/^@/, "").replace(/[^a-z0-9_.]/g, "").slice(0, 20))} placeholder="e.g. trader_joe" />
               {hint && <div style={{ fontSize: 12, color: hint[1], marginTop: 6, fontWeight: 600 }}>{hint[0]}</div>}
             </div>
           </div>
