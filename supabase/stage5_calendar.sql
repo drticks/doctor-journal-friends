@@ -14,7 +14,7 @@ alter table public.friend_calendars enable row level security;
 revoke all on public.friend_calendars from anon, authenticated;
 grant select on public.friend_calendars to authenticated;
 grant insert (owner, data, updated_at) on public.friend_calendars to authenticated;
-grant update (data, updated_at)        on public.friend_calendars to authenticated;
+grant update (owner, data, updated_at) on public.friend_calendars to authenticated;
 grant delete                           on public.friend_calendars to authenticated;
 
 drop policy if exists "calendar read"   on public.friend_calendars;
