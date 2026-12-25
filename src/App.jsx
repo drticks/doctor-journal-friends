@@ -3636,6 +3636,7 @@ function FriendsPage({ state, friends, calls, calShare }) {
       {calShare && (
         <div onClick={() => setShowCalSettings(true)} style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 16px", borderBottom: `1px solid ${C.border}`, cursor: "pointer", fontSize: 12.5 }}>
           <span>📅</span>
+          <span style={{ width: 20, height: 20, borderRadius: "50%", flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 900, color: "#fff", background: calShare.shared ? C.accent2 : "transparent", border: `2px solid ${calShare.shared ? C.accent2 : C.textDim}` }}>{calShare.shared ? "✓" : ""}</span>
           <span style={{ color: C.textMuted }}>Calendar sharing: <b style={{ color: calShare.shared ? C.accent2 : C.textDim }}>{calShare.shared ? "ON" : "OFF"}</b></span>
           <span style={{ flex: 1 }} />
           <span style={{ color: C.accent, fontWeight: 700 }}>Manage ›</span>
@@ -4171,9 +4172,15 @@ function CalendarShareSettings({ state, calShare, friendList, onClose }) {
     <FriendsModalShell title="Calendar sharing" onClose={onClose}>
       {!calShare.ready && <div style={{ color: C.yellow, fontSize: 13, lineHeight: 1.6, marginBottom: 12 }}>Calendar sharing needs a one-time setup. The journal admin must run <b>supabase/stage5_calendar.sql</b> (then <b>stage5b_calendar_access.sql</b>) in the Supabase SQL Editor.</div>}
       <div style={box}>
-        <div style={{ display: "inline-block", padding: "4px 12px", borderRadius: 20, fontSize: 12, fontWeight: 800, letterSpacing: 0.5, marginBottom: 10,
-          background: calShare.shared ? `${C.accent2}22` : C.surface, color: calShare.shared ? C.accent2 : C.textDim, border: `1px solid ${calShare.shared ? C.accent2 : C.border}` }}>
-          {calShare.shared ? "● SHARING IS ON" : "○ SHARING IS OFF"}
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
+          <div style={{ width: 40, height: 40, borderRadius: "50%", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 24, fontWeight: 900,
+            background: calShare.shared ? C.accent2 : "transparent", color: "#fff", border: `3px solid ${calShare.shared ? C.accent2 : C.textDim}` }}>
+            {calShare.shared ? "✓" : ""}
+          </div>
+          <div>
+            <div style={{ fontSize: 16, fontWeight: 900, letterSpacing: 0.3, color: calShare.shared ? C.accent2 : C.textMuted }}>{calShare.shared ? "SHARING IS ON" : "SHARING IS OFF"}</div>
+            <div style={{ fontSize: 11.5, color: C.textDim }}>{calShare.shared ? "Your friends can view your calendar" : "Nobody can see your calendar"}</div>
+          </div>
         </div>
         <div style={{ fontSize: 13, color: C.textMuted, lineHeight: 1.55, marginBottom: 12 }}>
           <b style={{ color: C.text }}>Share my trading calendar with friends (view only).</b> Friends can see your last 24 months of trades from the accounts you pick below: results, notes and screenshots. They can't change anything. Turning this off deletes the shared copy.
