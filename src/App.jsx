@@ -2874,7 +2874,7 @@ function useIsNarrow(px = 760) {
   return n;
 }
 
-const MISSING_RE = /PGRST205|42P01|schema cache|does not exist/i;
+const MISSING_RE = /PGRST205|42P01|schema cache|relation "?[\w.]+"? does not exist/i;
 const isMissingErr = (e) => MISSING_RE.test(`${e?.code || ""} ${e?.message || ""}`);
 const IDLE_AWAY_MS = 5 * 60 * 1000;
 
@@ -4077,13 +4077,25 @@ function useCalendarShare(userId, enabled, state) {
   useEffect(() => {
     if (!enabled || !userId) return;
     let dead = false;
-    supabase.from("friend_calendars").select("owner, updated_at, ids:data->sharedAccountIds").eq("owner", userId).maybeSingle().then(r => {
+    (async () => {
+      const r = await supabase.from("friend_calendars").select("owner, updated_at").eq("owner", userId).maybeSingle();
       if (dead) return;
       if (r.error) { if (isMissingErr(r.error)) setReady(false); setLoaded(true); return; }
       setReady(true); setShared(!!r.data);
-      if (r.data) { setLastSync(r.data.updated_at); if (Array.isArray(r.data.ids)) { accRef.current = r.data.ids; setAccountIdsState(r.data.ids); } }
+      if (r.data) {
+        setLastSync(r.data.updated_at);
+        let ids = null;
+        const q1 = await supabase.from("friend_calendars").select("ids:data->sharedAccountIds").eq("owner", userId).maybeSingle();
+        if (!q1.error && q1.data && Array.isArray(q1.data.ids)) ids = q1.data.ids;
+        else if (q1.error) {
+          const q2 = await supabase.from("friend_calendars").select("data").eq("owner", userId).maybeSingle();
+          if (!q2.error && q2.data && q2.data.data && Array.isArray(q2.data.data.sharedAccountIds)) ids = q2.data.data.sharedAccountIds;
+        }
+        if (dead) return;
+        if (ids) { accRef.current = ids; setAccountIdsState(ids); }
+      }
       setLoaded(true);
-    });
+    })();
     supabase.from("calendar_blocks").select("friend").then(r => {
       if (dead) return;
       if (r.error) { if (isMissingErr(r.error)) setBlocksReady(false); return; }
@@ -4159,17 +4171,22 @@ function CalendarShareSettings({ state, calShare, friendList, onClose }) {
     <FriendsModalShell title="Calendar sharing" onClose={onClose}>
       {!calShare.ready && <div style={{ color: C.yellow, fontSize: 13, lineHeight: 1.6, marginBottom: 12 }}>Calendar sharing needs a one-time setup. The journal admin must run <b>supabase/stage5_calendar.sql</b> (then <b>stage5b_calendar_access.sql</b>) in the Supabase SQL Editor.</div>}
       <div style={box}>
-        <label style={{ display: "flex", gap: 10, alignItems: "flex-start", cursor: calShare.ready ? "pointer" : "default" }}>
-          <input type="checkbox" checked={!!calShare.shared} disabled={!calShare.ready || busy === "on"} style={{ marginTop: 3 }}
-            onChange={e => run("on", async () => {
-              if (e.target.checked && !calShare.accountIds) { const r0 = await calShare.setAccounts(accounts.map(a => a.id)); if (r0 && !r0.ok) return r0; }
-              return calShare.setSharing(e.target.checked);
-            })} />
-          <span style={{ fontSize: 13, color: C.textMuted, lineHeight: 1.55 }}>
-            <b style={{ color: C.text }}>Share my trading calendar with friends (view only)</b><br />
-            Friends can see your last 24 months of trades from the accounts you pick below: results, notes and screenshots. They can't change anything. Turning this off deletes the shared copy.
-          </span>
-        </label>
+        <div style={{ display: "inline-block", padding: "4px 12px", borderRadius: 20, fontSize: 12, fontWeight: 800, letterSpacing: 0.5, marginBottom: 10,
+          background: calShare.shared ? `${C.accent2}22` : C.surface, color: calShare.shared ? C.accent2 : C.textDim, border: `1px solid ${calShare.shared ? C.accent2 : C.border}` }}>
+          {calShare.shared ? "● SHARING IS ON" : "○ SHARING IS OFF"}
+        </div>
+        <div style={{ fontSize: 13, color: C.textMuted, lineHeight: 1.55, marginBottom: 12 }}>
+          <b style={{ color: C.text }}>Share my trading calendar with friends (view only).</b> Friends can see your last 24 months of trades from the accounts you pick below: results, notes and screenshots. They can't change anything. Turning this off deletes the shared copy.
+        </div>
+        <Btn variant={calShare.shared ? "danger" : "primary"} disabled={!calShare.ready || busy === "on"} style={{ width: "100%", justifyContent: "center" }}
+          onClick={() => run("on", async () => {
+            const turnOn = !calShare.shared;
+            if (turnOn && !calShare.accountIds) { const r0 = await calShare.setAccounts(accounts.map(a => a.id)); if (r0 && !r0.ok) return r0; }
+            return calShare.setSharing(turnOn);
+          })}>
+          {busy === "on" ? "Please wait…" : calShare.shared ? "Turn sharing off" : "Turn sharing on"}
+        </Btn>
+        {calShare.shared && calShare.lastSync && <div style={{ fontSize: 11.5, color: C.textDim, marginTop: 8 }}>Shared copy last updated {dayLabel(calShare.lastSync).toLowerCase()} at {fmtClock(calShare.lastSync)}.</div>}
       </div>
       <div style={{ ...box, opacity: calShare.ready ? 1 : 0.6 }}>
         <div style={{ fontWeight: 800, fontSize: 13.5, marginBottom: 8 }}>Which accounts to share</div>
